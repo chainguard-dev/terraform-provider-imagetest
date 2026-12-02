@@ -13,6 +13,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/docker"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
@@ -54,6 +55,10 @@ type driver struct {
 	// run executes an eksctl command. Defaults to (*driver).eksctl; tests
 	// substitute it to exercise Teardown without eksctl or AWS.
 	run func(ctx context.Context, args ...string) error
+	// ec2 deletes the leftovers that block the eksctl deletes, see
+	// runCleaningENIs and deleteOrphanedClusterSGs. Teardown creates it when
+	// unset, tests set it to a fake.
+	ec2 *ec2.Client
 
 	podIdentityAssociations []*podIdentityAssociation
 	registries              map[string]*RegistryConfig
@@ -570,14 +575,57 @@ func (k *driver) removeKubeconfig() error {
 	return nil
 }
 
-// teardownCommands returns the eksctl commands Teardown runs, in order. Each
-// command is attempted even if an earlier one failed. Only the last one, the
-// cluster delete, decides whether teardown failed: `delete cluster --wait`
+// deleteNodeGroupArgs is the eksctl command that deletes the nodegroup, see
+// Teardown.
+func (k *driver) deleteNodeGroupArgs() []string {
+	return []string{
+		"delete", "nodegroup",
+		"--cluster", k.clusterName,
+		"--region", k.region,
+		"--name", k.nodeGroup,
+		"--drain=false",
+		"--wait",
+	}
+}
+
+// deleteClusterArgs is the eksctl command that deletes the cluster, see
+// Teardown.
+func (k *driver) deleteClusterArgs() []string {
+	return []string{
+		"delete", "cluster",
+		"--name", k.clusterName,
+		"--region", k.region,
+		"--force",
+		"--disable-nodegroup-eviction",
+		"--parallel", "25",
+		"--wait",
+	}
+}
+
+// nodeGroupTeardownTimeout bounds the nodegroup delete, including its retry.
+// It is half the teardown timeout, so the cluster delete always has at least
+// the other half (10m by default) for its own --timeout, however long the
+// nodegroup delete takes.
+func (k *driver) nodeGroupTeardownTimeout() time.Duration {
+	return k.teardownTimeout() / 2
+}
+
+// Teardown deletes the nodegroup and then the cluster. The whole teardown is
+// bounded by the teardown timeout (default teardownTimeoutDefault), detached
+// from the caller's cancellation, and the nodegroup delete by its share of it,
+// see nodeGroupTeardownTimeout. Failures are logged at error level, including
+// the tail of the eksctl output, since callers may downgrade the returned
+// error to a warning and a failed teardown means AWS resources have leaked.
+// The kubeconfig is removed afterwards either way, unless
+// IMAGETEST_EKS_SKIP_TEARDOWN keeps the cluster.
+//
+// The cluster delete runs even if the nodegroup delete failed, and only the
+// cluster delete decides whether teardown failed: `delete cluster --wait`
 // removes any nodegroup stacks still present, so if it succeeds nothing has
 // leaked no matter what happened before. A failed nodegroup delete is
 // expected whenever Setup failed before the nodegroup stack existed (the
 // name is recorded before the create runs, and the provider tears down after
-// a failed Setup too); eksctl then cannot find it and errors.
+// a failed Setup too), eksctl then cannot find it and errors.
 //
 // The nodegroup is deleted first, on its own, with --drain=false. These are
 // throwaway clusters, so draining is pointless work, and it is also the step
@@ -591,46 +639,24 @@ func (k *driver) removeKubeconfig() error {
 // outright, so it runs first and waits for the stack to be gone. The cluster
 // delete then finds no nodegroup stacks and has nothing to drain.
 //
+// While the nodegroup delete runs, the network interfaces the VPC CNI leaves
+// behind on terminated nodes are deleted, since they keep the nodegroup
+// security group and so the nodegroup stack from being deleted, see
+// runCleaningENIs. If the nodegroup delete fails anyway it is retried, with
+// the same cleanup, within the nodegroup's share of the timeout.
+//
 // The cluster delete keeps --force (continue past errors, e.g. an unreachable
 // control plane), and keeps the PDB-bypassing, parallel drain flags as a
 // fallback for the case where the nodegroup delete failed and its stack is
 // still around. --wait makes eksctl report CloudFormation failures (e.g. a
-// stack stuck in DELETE_FAILED on dangling ENIs) instead of exiting after
-// the delete request is accepted, so leaks surface as errors.
+// stack stuck in DELETE_FAILED) instead of exiting after the delete request
+// is accepted, so leaks surface as errors. If it fails while the cluster
+// security group EKS created is still in the VPC with nothing attached, that
+// group is deleted and the cluster delete is retried, see
+// deleteOrphanedClusterSGs.
 //
 // Pod identity role stacks and addons are removed by the cluster delete, so
 // there is no separate deletion for them.
-func (k *driver) teardownCommands() [][]string {
-	var cmds [][]string
-	if k.nodeGroup != "" {
-		cmds = append(cmds, []string{
-			"delete", "nodegroup",
-			"--cluster", k.clusterName,
-			"--region", k.region,
-			"--name", k.nodeGroup,
-			"--drain=false",
-			"--wait",
-		})
-	}
-	cmds = append(cmds, []string{
-		"delete", "cluster",
-		"--name", k.clusterName,
-		"--region", k.region,
-		"--force",
-		"--disable-nodegroup-eviction",
-		"--parallel", "25",
-		"--wait",
-	})
-	return cmds
-}
-
-// Teardown deletes the nodegroup and then the cluster, see teardownCommands.
-// The whole teardown is bounded by the teardown timeout (default
-// teardownTimeoutDefault), detached from the caller's cancellation. Failures
-// are logged at error level, including the tail of the eksctl output, since
-// callers may downgrade the returned error to a warning and a failed teardown
-// means AWS resources have leaked. The kubeconfig is removed afterwards
-// either way, unless IMAGETEST_EKS_SKIP_TEARDOWN keeps the cluster.
 func (k *driver) Teardown(ctx context.Context) (err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k.teardownTimeout())
 	defer cancel()
@@ -645,22 +671,27 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 	// Every eksctl call gets the kubeconfig (KUBECONFIG), so it goes last.
 	defer func() { err = errors.Join(err, k.removeKubeconfig()) }()
 
-	cmds := k.teardownCommands()
-	var errs []error
-	for i, args := range cmds {
-		err := k.run(ctx, args...)
-		if err == nil {
-			continue
+	if k.ec2 == nil {
+		client, err := newEC2Client(ctx, k.region, k.awsProfile)
+		if err != nil {
+			// eksctl may still get through, so this is not fatal.
+			log.Warnf("Not cleaning up leftover network interfaces and security groups of EKS cluster %s: %v", k.clusterName, err)
 		}
-		err = fmt.Errorf("eksctl %s %s: %w", args[0], args[1], err)
-		if i < len(cmds)-1 {
-			// Not final: the cluster delete below still removes whatever is
-			// left. Logged at warning level in case it does not, then this
-			// is the context for that failure.
+		k.ec2 = client
+	}
+
+	var errs []error
+	if k.nodeGroup != "" {
+		if err := k.deleteNodeGroup(ctx); err != nil {
+			// The cluster delete below still removes whatever is left.
+			// Logged at warning level in case it does not, then this is
+			// the context for that failure.
 			log.Warnf("%v (continuing with the cluster delete, which removes any remaining nodegroup)", err)
 			errs = append(errs, err)
-			continue
 		}
+	}
+
+	if err := k.deleteCluster(ctx); err != nil {
 		errs = append(errs, err)
 		log.Errorf("Teardown of EKS cluster %s (region %s) failed, AWS resources have likely leaked and need manual cleanup: %s", k.clusterName, k.region, k.manualCleanup())
 		return errors.Join(errs...)
@@ -670,19 +701,54 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 	return nil
 }
 
-// manualCleanup is the command sequence to remove the cluster by hand. It is
-// the same order Teardown uses, since a plain `eksctl delete cluster` would
+// deleteNodeGroup deletes the nodegroup within nodeGroupTeardownTimeout,
+// cleaning up leftover network interfaces alongside. A failed delete is
+// retried one time.
+func (k *driver) deleteNodeGroup(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, k.nodeGroupTeardownTimeout())
+	defer cancel()
+
+	args := k.deleteNodeGroupArgs()
+	err := k.runCleaningENIs(ctx, args...)
+	if err == nil {
+		return nil
+	}
+	clog.FromContext(ctx).Warnf("eksctl delete nodegroup: %v (retrying)", err)
+	if err := k.runCleaningENIs(ctx, args...); err != nil {
+		return fmt.Errorf("eksctl delete nodegroup: %w", err)
+	}
+	return nil
+}
+
+// deleteCluster deletes the cluster. A failed delete is retried one time if
+// an orphaned cluster security group was found and deleted.
+func (k *driver) deleteCluster(ctx context.Context) error {
+	args := k.deleteClusterArgs()
+	err := k.run(ctx, args...)
+	if err != nil && k.deleteOrphanedClusterSGs(ctx) {
+		clog.FromContext(ctx).Warnf("eksctl delete cluster: %v (retrying without the orphaned cluster security group)", err)
+		err = k.run(ctx, args...)
+	}
+	if err != nil {
+		return fmt.Errorf("eksctl delete cluster: %w", err)
+	}
+	return nil
+}
+
+// manualCleanup is the command sequence to remove the cluster by hand. It
+// follows Teardown: leftover network interfaces go first, then the nodegroup,
+// without a drain, then the cluster. A plain `eksctl delete cluster` would
 // run into the very drain that Teardown avoids.
 func (k *driver) manualCleanup() string {
-	var b strings.Builder
-	for i, args := range k.teardownCommands() {
-		if i > 0 {
-			b.WriteString(" && ")
-		}
-		b.WriteString("eksctl ")
-		b.WriteString(strings.Join(args, " "))
+	cmds := []string{fmt.Sprintf(
+		"for eni in $(aws ec2 describe-network-interfaces --region %s --filters Name=status,Values=available Name=tag:%s,Values=%s --query 'NetworkInterfaces[].NetworkInterfaceId' --output text); do aws ec2 delete-network-interface --region %s --network-interface-id $eni; done",
+		k.region, cniClusterTag, k.clusterName, k.region,
+	)}
+	if k.nodeGroup != "" {
+		cmds = append(cmds, "eksctl "+strings.Join(k.deleteNodeGroupArgs(), " "))
 	}
-	return b.String()
+	cmds = append(cmds, "eksctl "+strings.Join(k.deleteClusterArgs(), " "))
+	return strings.Join(cmds, " && ")
 }
 
 func (k *driver) Run(ctx context.Context, ref name.Reference) (*drivers.RunResult, error) {
