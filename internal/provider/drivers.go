@@ -706,7 +706,7 @@ kubectl rollout status deployment/coredns -n kube-system --timeout=60s
 		ec2Client := ec2.NewFromConfig(awsCfg)
 		iamClient := iam.NewFromConfig(awsCfg)
 
-		return mc2.NewDriver(driverCfg, ec2Client, iamClient)
+		return mc2.NewDriver(id, driverCfg, ec2Client, iamClient)
 
 	case DriverSSH:
 		cfg := driversCfg.SSH
