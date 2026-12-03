@@ -38,6 +38,7 @@ type resource interface {
 }
 
 type driver struct {
+	id    string // imagetest_tests resource ID, e.g. <name>-ec2-<4 hex>
 	name  string
 	cfg   Config
 	stack *harness.Stack
@@ -58,12 +59,13 @@ type driver struct {
 	host *sshhost.Host
 }
 
-func NewDriver(cfg Config, ec2Client *ec2.Client, iamClient *iam.Client) (*driver, error) {
+func NewDriver(id string, cfg Config, ec2Client *ec2.Client, iamClient *iam.Client) (*driver, error) {
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	return &driver{
+		id:    id,
 		cfg:   cfg,
 		stack: harness.NewStack(),
 		ec2:   ec2Client,
@@ -473,6 +475,7 @@ func (d *driver) baseTags(name string) map[string]string {
 		"imagetest":           "true",
 		"imagetest:driver":    "ec2",
 		"imagetest:test-name": d.name,
+		"imagetest:test-id":   d.id,
 		"imagetest:expires":   time.Now().Add(2 * time.Hour).Format(time.RFC3339),
 		"Team":                "Containers",
 		"Project":             "terraform-provider-imagetest",

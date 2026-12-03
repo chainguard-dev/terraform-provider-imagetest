@@ -105,7 +105,7 @@ func TestFlociPlacement(t *testing.T) {
 		}
 	})
 
-	d, err := NewDriver(Config{
+	d, err := NewDriver("imagetest-floci-ec2-0000", Config{
 		VPCID:  vpcID,
 		AMI:    "ami-floci-test",
 		Region: "us-east-1",

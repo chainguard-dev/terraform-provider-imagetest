@@ -96,10 +96,10 @@ func (i *instance) create(ctx context.Context) (Teardown, error) {
 				DeleteOnTermination: aws.Bool(true),
 			},
 		}},
-		TagSpecifications: []types.TagSpecification{{
-			ResourceType: types.ResourceTypeInstance,
-			Tags:         i.tags,
-		}},
+		TagSpecifications: []types.TagSpecification{
+			{ResourceType: types.ResourceTypeInstance, Tags: i.tags},
+			{ResourceType: types.ResourceTypeVolume, Tags: i.tags},
+		},
 	}
 
 	if i.profileName != "" {

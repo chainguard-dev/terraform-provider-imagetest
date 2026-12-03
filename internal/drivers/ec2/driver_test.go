@@ -174,7 +174,7 @@ func TestValidatePrePullImages(t *testing.T) {
 func TestTeardownExistingInstanceRunsStack(t *testing.T) {
 	for _, skip := range []bool{false, true} {
 		t.Run(fmt.Sprintf("skip_teardown=%t", skip), func(t *testing.T) {
-			d, err := NewDriver(Config{
+			d, err := NewDriver("", Config{
 				ExistingInstance: &ExistingInstance{IP: "192.0.2.10", SSHKey: "/tmp/key"},
 				SkipTeardown:     skip,
 			}, nil, nil)
@@ -222,4 +222,11 @@ func TestDiagnose(t *testing.T) {
 			assert.Contains(t, err.Error(), "not created")
 		})
 	}
+}
+
+func TestBaseTagsTestID(t *testing.T) {
+	d := &driver{id: "openstack-placement-2026.1-oshelm-ec2-afdd", name: "imagetest-ec2-1234abcd"}
+	tags := d.baseTags("imagetest-ec2-1234abcd-instance")
+	assert.Equal(t, "openstack-placement-2026.1-oshelm-ec2-afdd", tags["imagetest:test-id"])
+	assert.Equal(t, "imagetest-ec2-1234abcd", tags["imagetest:test-name"])
 }
