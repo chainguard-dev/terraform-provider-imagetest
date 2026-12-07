@@ -44,6 +44,13 @@ type Config struct {
 	// PATH and credentials that can read the registry.
 	PullECRWithHostCredentials bool
 
+	// LoadImagesOverSSH reads each image from its registry with the
+	// caller's keychain and loads it into the host's daemon over the Docker
+	// tunnel, so no registry credential reaches the host. An image the
+	// daemon already has is not sent again. It can't be set with
+	// PullECRWithHostCredentials.
+	LoadImagesOverSSH bool
+
 	// Commands run on the host on failure, see Diagnose.
 	OnFailure []string
 
@@ -89,6 +96,9 @@ func (c *Config) validate() error {
 	}
 	if c.SSHPort < 1 || c.SSHPort > 65535 {
 		return fmt.Errorf("ssh_port %d is out of range", c.SSHPort)
+	}
+	if c.LoadImagesOverSSH && c.PullECRWithHostCredentials {
+		return fmt.Errorf("load_images_over_ssh and pull_ecr_with_host_credentials can't both be set: one loads images over the tunnel, the other pulls them on the host")
 	}
 	if c.LockPath != "" && !path.IsAbs(c.LockPath) {
 		return fmt.Errorf("lock_path %q must be an absolute path on the host", c.LockPath)

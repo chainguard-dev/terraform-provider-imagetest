@@ -16,7 +16,9 @@
 //     required: the host is reached by address, often over the internet,
 //     and image pulls send the caller's registry credentials over the
 //     tunnel. With Config.PullECRWithHostCredentials, every image outside
-//     a private ECR registry still does. Every SSH connection, the Docker
+//     a private ECR registry still does. With Config.LoadImagesOverSSH,
+//     none does, but the pin still guards the tunnel the images and tests
+//     go over. Every SSH connection, the Docker
 //     tunnel and the Go client alike, accepts only the keys the file
 //     records for the host and fails on a mismatch. The file is in OpenSSH
 //     known_hosts format, as written by `ssh-keyscan -p <port> -t ed25519
@@ -53,9 +55,17 @@
 //     a private ECR registry is instead pulled by the docker CLI on the
 //     host with the host's own AWS credentials through
 //     docker-credential-ecr-login, which caches the ECR token under the
-//     host user's home. Images are
-//     pulled as given, by digest, never with a platform override: the
-//     daemon selects its own platform from a multi-arch index.
+//     host user's home. With Config.LoadImagesOverSSH, the driver reads
+//     each image from its registry with the caller's keychain, for the
+//     daemon's own OS and architecture, and loads it over the Docker
+//     tunnel as a docker-save tarball. No credential reaches the host. An
+//     image whose config or manifest digest the daemon already has under
+//     its loaded name is not sent again, and each load logs its bytes and
+//     time. A by-digest image is loaded under the tag
+//     imagetest-sha256-<hex> in its repository, since a loaded image has
+//     no RepoDigests, and its test container runs from that tag. Images
+//     are pulled as given, by digest, never with a platform override: the
+//     daemon's own platform is selected from a multi-arch index.
 //
 // # Phase: Run
 //

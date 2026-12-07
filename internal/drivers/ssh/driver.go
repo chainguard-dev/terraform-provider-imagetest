@@ -70,6 +70,7 @@ func (d *driver) Setup(ctx context.Context) error {
 		Stack:         d.stack,
 
 		PullECRWithHostCredentials: d.cfg.PullECRWithHostCredentials,
+		LoadImagesOverSSH:          d.cfg.LoadImagesOverSSH,
 	}
 	if err := host.Load(); err != nil {
 		return err
