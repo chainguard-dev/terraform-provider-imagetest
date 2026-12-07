@@ -220,6 +220,7 @@ type SSHDriverResourceModel struct {
 	Timeouts      *DriverTimeoutsResourceModel `tfsdk:"timeouts"`
 
 	PullECRWithHostCredentials types.Bool `tfsdk:"pull_ecr_with_host_credentials"`
+	LoadImagesOverSSH          types.Bool `tfsdk:"load_images_over_ssh"`
 }
 
 func parseTimeoutsModel(m *DriverTimeoutsResourceModel) (drivers.Timeouts, error) {
@@ -726,6 +727,7 @@ kubectl rollout status deployment/coredns -n kube-system --timeout=60s
 			Env:        make(map[string]string),
 
 			PullECRWithHostCredentials: cfg.PullECRWithHostCredentials.ValueBool(),
+			LoadImagesOverSSH:          cfg.LoadImagesOverSSH.ValueBool(),
 		}
 
 		var err error
@@ -1102,7 +1104,7 @@ func DriverResourceSchema(ctx context.Context) schema.SingleNestedAttribute {
 var driverResourceSchemaSSH = schema.SingleNestedAttribute{
 	Description: "The ssh driver. Runs tests on a host that already exists, over SSH. " +
 		"The host runs Docker; the driver pulls the images under test into its daemon before the tests start, runs each test container under a unique name, and removes the containers at teardown. " +
-		"Pulls send the caller's registry credentials to the daemon, or with `pull_ecr_with_host_credentials` the host pulls private ECR images with its own credentials. " +
+		"Pulls send the caller's registry credentials to the daemon, or with `pull_ecr_with_host_credentials` the host pulls private ECR images with its own credentials, or with `load_images_over_ssh` the driver reads each image with the caller's credentials and loads it over the tunnel, so no credential reaches the host. " +
 		"Every container it creates carries the per-run label `imagetest:test-name=<run>`, and the test container gets `IMAGETEST_RUN_LABEL` (the key) and `IMAGETEST_RUN` (the value) in its environment, so a test that starts containers through the Docker socket can pass `--label \"$IMAGETEST_RUN_LABEL=$IMAGETEST_RUN\"` and teardown removes them with the run. " +
 		"A failed first SSH connection is reported with a message starting `imagetest: ssh connection failed: `, so a caller can tell a connection that failed from a test that failed. " +
 		"It creates no infrastructure and builds no cloud clients.",
@@ -1126,8 +1128,15 @@ var driverResourceSchemaSSH = schema.SingleNestedAttribute{
 		},
 		"known_hosts": schema.StringAttribute{
 			Description: "Path to an OpenSSH known_hosts file with the host's key, as written by `ssh-keyscan -p <port> -t ed25519 <host>`; the entry must name `host` as given, as `[host]:port` when the port is not 22. " +
-				"Every SSH connection verifies the host key against it and fails on a mismatch. Required: the host is reached by address and image pulls send the caller's registry credentials over the tunnel. With `pull_ecr_with_host_credentials`, every image outside a private ECR registry still does.",
+				"Every SSH connection verifies the host key against it and fails on a mismatch. Required: the host is reached by address and image pulls send the caller's registry credentials over the tunnel. With `pull_ecr_with_host_credentials`, every image outside a private ECR registry still does. With `load_images_over_ssh`, none does, but the pin still guards the tunnel the images and tests go over.",
 			Required: true,
+		},
+		"load_images_over_ssh": schema.BoolAttribute{
+			Description: "Read each image under test from its registry with the caller's credentials, for the daemon's OS and architecture, and load it into the host's daemon over the SSH tunnel as a docker-save tarball, instead of having the daemon pull it. " +
+				"No registry credential reaches the host, so it needs none of its own. An image the daemon already has, by config or manifest digest, is not sent again; otherwise the whole image is sent, and each load logs its bytes and time. " +
+				"A by-digest image is loaded under the tag `imagetest-sha256-<hex>` in its repository, since a loaded image has no repo digest, and the test container runs from that tag. " +
+				"Can't be set with `pull_ecr_with_host_credentials` (default: false).",
+			Optional: true,
 		},
 		"pull_ecr_with_host_credentials": schema.BoolAttribute{
 			Description: "Pull images in private ECR registries with the docker CLI on the host, through docker-credential-ecr-login and the host's own AWS credentials, instead of sending the caller's registry credentials to the daemon. " +

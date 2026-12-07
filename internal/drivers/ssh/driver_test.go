@@ -62,6 +62,16 @@ func TestValidate(t *testing.T) {
 		name:    "relative lock_path rejected",
 		mutate:  func(c *Config) { c.LockPath = "gpu.lock" },
 		wantErr: `lock_path "gpu.lock" must be an absolute path`,
+	}, {
+		name:   "load_images_over_ssh accepted",
+		mutate: func(c *Config) { c.LoadImagesOverSSH = true },
+	}, {
+		name: "load_images_over_ssh with pull_ecr_with_host_credentials rejected",
+		mutate: func(c *Config) {
+			c.LoadImagesOverSSH = true
+			c.PullECRWithHostCredentials = true
+		},
+		wantErr: "load_images_over_ssh and pull_ecr_with_host_credentials can't both be set",
 	}}
 
 	for _, tc := range tests {

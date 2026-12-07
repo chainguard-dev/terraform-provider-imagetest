@@ -130,15 +130,21 @@ func (h *Host) waitDocker(ctx context.Context, cli *client.Client) error {
 	return nil
 }
 
-// pullImage pulls ref into the host's Docker daemon, retrying with backoff.
-// With PullECRWithHostCredentials set, an image in a private ECR registry is
-// pulled on the host with the host's own credentials (see pullOnHost). Every
-// other pull sends the caller's registry credentials to the daemon.
+// pullImage puts ref into the host's Docker daemon, retrying with backoff.
+// With LoadImagesOverSSH set, the image is read here with the caller's
+// keychain and loaded over the tunnel (see loadImage), so no registry
+// credential reaches the host. With PullECRWithHostCredentials set, an
+// image in a private ECR registry is pulled on the host with the host's
+// own credentials (see pullOnHost). Every other pull sends the caller's
+// registry credentials to the daemon.
 func (h *Host) pullImage(ctx context.Context, cli *client.Client, ref name.Reference) error {
 	var pull func(context.Context) error
-	if h.pullsOnHost(ref) {
+	switch {
+	case h.LoadImagesOverSSH:
+		pull = func(ctx context.Context) error { return loadImage(ctx, cli, ref) }
+	case h.pullsOnHost(ref):
 		pull = func(ctx context.Context) error { return h.pullOnHost(ctx, ref) }
-	} else {
+	default:
 		auth, err := callerRegistryAuth(ref)
 		if err != nil {
 			return err
@@ -263,11 +269,12 @@ func hostPullScript(ref name.Reference) ([]string, error) {
 }
 
 // PrePullImages pulls images into the host's Docker daemon the same way Run
-// pulls the test image (see pullImage): with the caller's keychain, or for
-// ECR images with the host's own credentials when PullECRWithHostCredentials
-// is set. References are pulled as given (by digest when the caller resolved
-// one) and never with a platform override: the daemon selects its own
-// platform from a multi-arch index.
+// pulls the test image (see pullImage): with the caller's keychain, for ECR
+// images with the host's own credentials when PullECRWithHostCredentials is
+// set, or loaded over the tunnel when LoadImagesOverSSH is set. References
+// are pulled as given (by digest when the caller resolved one) and never
+// with a platform override: the daemon's own platform is selected from a
+// multi-arch index.
 func (h *Host) PrePullImages(ctx context.Context, images []string) error {
 	if len(images) == 0 {
 		return nil
@@ -333,7 +340,7 @@ func (h *Host) runContainer(ctx context.Context, cli *client.Client, ref name.Re
 	containerName := fmt.Sprintf("%s-test-%s", h.Name, uuid.New().String()[:8])
 	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
-			Image:        ref.String(),
+			Image:        h.containerImage(ref),
 			User:         "0:0",
 			Env:          env,
 			Labels:       h.Labels(),
