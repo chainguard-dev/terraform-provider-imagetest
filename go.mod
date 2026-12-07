@@ -17,7 +17,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/lambda v1.118.1
 	github.com/aws/smithy-go v1.28.10
 	github.com/chainguard-dev/clog v1.8.1
-	github.com/charmbracelet/log v1.0.0
+	github.com/charmbracelet/log v1.0.1
 	github.com/containerd/errdefs v1.0.0
 	github.com/docker/cli v29.10.1+incompatible
 	github.com/google/go-cmp v0.7.0
