@@ -6,5 +6,12 @@ name: docker
 packages: [busybox, docker, iptables]
 cmd: [sh, ./docker.sh]
 timeout: 5m
+inputs:
+  # classic (the overlay2 graph driver) or containerd (containerd's
+  # overlayfs snapshotter).
+  image_store:
+    type: string
+    default: classic
+    env: DOCKER_IMAGE_STORE
 exports:
   DOCKER_HOST: unix:///var/run/docker.sock
