@@ -2,6 +2,7 @@ package ec2
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -26,7 +27,7 @@ type instance struct {
 	securityGroupID string
 	keyName         string
 	profileName     string
-	userData        string
+	userData        string // as cloud-init reads it; base64 encoded at launch
 	// terminateOnStop makes a shutdown from inside the instance terminate
 	// it, so the deadline boothook frees it rather than stopping it.
 	terminateOnStop bool
@@ -110,7 +111,7 @@ func (i *instance) runInput() *ec2.RunInstancesInput {
 	}
 
 	if i.userData != "" {
-		input.UserData = aws.String(i.userData)
+		input.UserData = aws.String(base64.StdEncoding.EncodeToString([]byte(i.userData)))
 	}
 
 	if i.terminateOnStop {

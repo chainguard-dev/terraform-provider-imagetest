@@ -58,9 +58,11 @@
 // as a part of a multipart user_data next to the caller's own, that powers it
 // off at that time, which terminates it and frees its subnet. Shutting the
 // instance down from inside, for any reason, therefore terminates it. With no
-// deadline known, or when IMAGETEST_SKIP_TEARDOWN or
-// IMAGETEST_SKIP_TEARDOWN_ON_FAILURE may keep the instance for debugging,
-// the instance is launched as before and the deadline is 2h from Setup.
+// deadline known, the instance is launched as before and the deadline is 2h
+// from Setup. When IMAGETEST_SKIP_TEARDOWN or
+// IMAGETEST_SKIP_TEARDOWN_ON_FAILURE may keep the instance for debugging, it
+// is launched as before and the deadline is the later of the run's deadline
+// and 2h from Setup.
 //
 // All resources are tagged with imagetest:expires, the deadline in UTC, for
 // fallback cleanup: an expired subnet with no network interfaces is unused.

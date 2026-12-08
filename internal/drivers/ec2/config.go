@@ -29,7 +29,7 @@ type Config struct {
 	// Test execution
 	SetupCommands []string
 	Env           map[string]string
-	UserData      string
+	UserData      string // cloud-init user data as given; the driver encodes it
 
 	// Container
 	VolumeMounts []string

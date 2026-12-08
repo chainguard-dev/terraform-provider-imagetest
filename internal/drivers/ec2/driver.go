@@ -95,11 +95,25 @@ func (d *driver) Setup(ctx context.Context) error {
 }
 
 // setDeadline sets the run's deadline, and whether the instance powers
-// itself off then. An instance that teardown may keep for debugging does not.
+// itself off then. An instance that teardown may keep for debugging does
+// not, and its imagetest:expires is at least defaultLifetime away, so a
+// reaper leaves it for someone to inspect after the run.
 func (d *driver) setDeadline(ctx context.Context, now time.Time, cgDeadline string) {
 	deadline, known := runDeadline(ctx, now, cgDeadline)
+	if d.cfg.SkipTeardown || d.cfg.SkipTeardownOnFailure {
+		d.deadline = later(deadline, now.Add(defaultLifetime))
+		d.selfTerminate = false
+		return
+	}
 	d.deadline = deadline
-	d.selfTerminate = known && !d.cfg.SkipTeardown && !d.cfg.SkipTeardownOnFailure
+	d.selfTerminate = known
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (d *driver) setupExistingInstance(ctx context.Context) error {

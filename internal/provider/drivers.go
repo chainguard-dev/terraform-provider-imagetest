@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"maps"
@@ -677,11 +676,6 @@ kubectl rollout status deployment/coredns -n kube-system --timeout=60s
 		// Capture device mounts
 		for _, mount := range driversCfg.EC2.DeviceMounts {
 			driverCfg.DeviceMounts = append(driverCfg.DeviceMounts, mount.ValueString())
-		}
-
-		// Base64 encode user data if provided
-		if driverCfg.UserData != "" {
-			driverCfg.UserData = base64.StdEncoding.EncodeToString([]byte(driverCfg.UserData))
 		}
 
 		timeouts, err := parseTimeoutsModel(driversCfg.EC2.Timeouts)
