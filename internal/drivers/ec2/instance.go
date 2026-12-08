@@ -27,6 +27,9 @@ type instance struct {
 	keyName         string
 	profileName     string
 	userData        string
+	// terminateOnStop makes a shutdown from inside the instance terminate
+	// it, so the deadline boothook frees it rather than stopping it.
+	terminateOnStop bool
 	sshPort         int32
 	tags            []types.Tag
 
@@ -73,9 +76,7 @@ func isAZRetryable(err error) bool {
 	return false
 }
 
-func (i *instance) create(ctx context.Context) (Teardown, error) {
-	log := clog.FromContext(ctx)
-
+func (i *instance) runInput() *ec2.RunInstancesInput {
 	input := &ec2.RunInstancesInput{
 		ImageId:      aws.String(i.ami),
 		InstanceType: i.instanceType,
@@ -111,6 +112,18 @@ func (i *instance) create(ctx context.Context) (Teardown, error) {
 	if i.userData != "" {
 		input.UserData = aws.String(i.userData)
 	}
+
+	if i.terminateOnStop {
+		input.InstanceInitiatedShutdownBehavior = types.ShutdownBehaviorTerminate
+	}
+
+	return input
+}
+
+func (i *instance) create(ctx context.Context) (Teardown, error) {
+	log := clog.FromContext(ctx)
+
+	input := i.runInput()
 
 	// Retry RunInstances to handle IAM eventual consistency.
 	// The instance profile may not be immediately available after creation.

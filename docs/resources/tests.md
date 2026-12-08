@@ -168,7 +168,7 @@ Optional:
 - `ssh_user` (String) SSH user for connecting to the instance (default: ubuntu).
 - `subnet_cidr` (String) The CIDR block for the subnet. If not specified, an available /24 is auto-detected.
 - `timeouts` (Attributes) Timeout configuration for driver lifecycle phases. (see [below for nested schema](#nestedatt--drivers--ec2--timeouts))
-- `user_data` (String) Cloud-init user data (will be base64 encoded).
+- `user_data` (String) Cloud-init user data (will be base64 encoded). When the run has a deadline (the tests resource's timeout, or `CG_DEADLINE` from CI that kills steps at that time without a signal), the driver sends it as one part of a multipart message next to a cloud-init boothook that powers the instance off at that deadline, and launches the instance with shutdown behavior `terminate`, so a run killed before its teardown does not leak the instance. A shutdown from inside the instance then terminates it. `IMAGETEST_SKIP_TEARDOWN` and `IMAGETEST_SKIP_TEARDOWN_ON_FAILURE` turn this off.
 - `volume_mounts` (List of String) Volume mounts for the test container (format: src:dst).
 - `vpc_id` (String) The VPC ID to create resources in. Required unless using existing_instance (deprecated). With DNS hostnames enabled on the VPC, the driver connects to the instance by its public DNS name when that name resolves to the instance's public IP, otherwise by its public IP.
 

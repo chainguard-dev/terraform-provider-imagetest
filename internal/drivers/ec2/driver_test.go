@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -229,4 +230,24 @@ func TestBaseTagsTestID(t *testing.T) {
 	tags := d.baseTags("imagetest-ec2-1234abcd-instance")
 	assert.Equal(t, "openstack-placement-2026.1-oshelm-ec2-afdd", tags["imagetest:test-id"])
 	assert.Equal(t, "imagetest-ec2-1234abcd", tags["imagetest:test-name"])
+}
+
+// TestBaseTagsDeadline checks that every resource's imagetest:expires is the
+// run's deadline, the time the instance powers itself off, in UTC: a reaper
+// may compare it as text, which a local offset would misorder.
+func TestBaseTagsDeadline(t *testing.T) {
+	east := time.FixedZone("UTC-5", -5*60*60)
+	d := &driver{deadline: time.Date(2026, 12, 8, 9, 30, 0, 0, east)}
+	for _, name := range []string{"x-sg", "x-subnet", "x-instance"} {
+		assert.Equal(t, "2026-12-08T14:30:00Z", d.baseTags(name)["imagetest:expires"], name)
+	}
+}
+
+func TestBaseTagsRunAttempt(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_RUN_ID", "1234567890")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "2")
+	tags := (&driver{}).baseTags("x")
+	assert.Equal(t, "1234567890", tags["imagetest:run-id"])
+	assert.Equal(t, "2", tags["imagetest:run-attempt"])
 }

@@ -628,6 +628,9 @@ kubectl rollout status deployment/coredns -n kube-system --timeout=60s
 		if v, ok := os.LookupEnv("IMAGETEST_SKIP_TEARDOWN"); ok && v != "" {
 			driverCfg.SkipTeardown = true
 		}
+		if v, ok := os.LookupEnv("IMAGETEST_SKIP_TEARDOWN_ON_FAILURE"); ok && v != "" {
+			driverCfg.SkipTeardownOnFailure = true
+		}
 
 		// Handle existing instance mode
 		if driversCfg.EC2.ExistingInstance != nil {
@@ -1241,7 +1244,7 @@ var driverResourceSchemaEC2 = schema.SingleNestedAttribute{
 			Optional:    true,
 		},
 		"user_data": schema.StringAttribute{
-			Description: "Cloud-init user data (will be base64 encoded).",
+			Description: "Cloud-init user data (will be base64 encoded). When the run has a deadline (the tests resource's timeout, or `CG_DEADLINE` from CI that kills steps at that time without a signal), the driver sends it as one part of a multipart message next to a cloud-init boothook that powers the instance off at that deadline, and launches the instance with shutdown behavior `terminate`, so a run killed before its teardown does not leak the instance. A shutdown from inside the instance then terminates it. `IMAGETEST_SKIP_TEARDOWN` and `IMAGETEST_SKIP_TEARDOWN_ON_FAILURE` turn this off.",
 			Optional:    true,
 		},
 		"volume_mounts": schema.ListAttribute{
