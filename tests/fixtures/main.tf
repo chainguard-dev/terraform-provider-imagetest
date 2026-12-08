@@ -3,6 +3,11 @@ terraform {
     apko      = { source = "chainguard-dev/apko" }
     imagetest = { source = "chainguard-dev/imagetest" }
     oci       = { source = "chainguard-dev/oci" }
+    # Pinned so init does not install whatever HashiCorp publishes next.
+    # The constraint also binds the null_resource and external data source
+    # in tflib/imagetest/sandboxes/bash. Raise these by hand.
+    external = { source = "hashicorp/external", version = "2.4.2" }
+    null     = { source = "hashicorp/null", version = "3.3.2" }
   }
 
   backend "inmem" {}
