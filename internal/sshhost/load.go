@@ -36,6 +36,9 @@ import (
 // registry.example/repo:imagetest-sha256-<hex>.
 const loadedTagPrefix = "imagetest-"
 
+// maxTagLen is the longest tag Docker accepts (distribution/reference).
+const maxTagLen = 128
+
 // LoadedName returns the name ref has in the host's daemon once
 // LoadImagesOverSSH loads it: a tag as given, and a digest as a tag that
 // carries the digest. Neither image store can find a loaded image by the
@@ -43,12 +46,19 @@ const loadedTagPrefix = "imagetest-"
 // pull, and the containerd store names the loaded image by its tag. So the
 // test container runs from this name (containerImage), and the provider
 // gives it to the tests as each image's IMAGES ref.
+//
+// A digest longer than sha256's, such as sha512's, would make a tag over
+// Docker's 128 characters, so its hex is cut to fit. What is left still
+// names one image (444 bits of a sha512), and a name clash couldn't stand
+// in for the image anyway: a load is skipped only when the daemon's ID
+// under the name is the image's own digest (hasImage).
 func LoadedName(ref name.Reference) name.Tag {
 	switch r := ref.(type) {
 	case name.Tag:
 		return r
 	case name.Digest:
-		return r.Context().Tag(loadedTagPrefix + strings.ReplaceAll(r.DigestStr(), ":", "-"))
+		tag := loadedTagPrefix + strings.ReplaceAll(r.DigestStr(), ":", "-")
+		return r.Context().Tag(tag[:min(len(tag), maxTagLen)])
 	default:
 		return ref.Context().Tag(loadedTagPrefix + ref.Identifier())
 	}
