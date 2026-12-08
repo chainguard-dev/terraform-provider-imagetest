@@ -54,19 +54,27 @@ func (h *Host) dockerClient(ctx context.Context) (*client.Client, error) {
 		return nil, fmt.Errorf("creating SSH connection helper: %w", err)
 	}
 
-	cli, err := client.New(
-		client.WithHTTPClient(&http.Client{
-			Transport: &http.Transport{DialContext: helper.Dialer},
-		}),
-		client.WithHost(url),
-		client.WithDialContext(helper.Dialer),
-	)
+	cli, err := newDockerClient(url, helper.Dialer)
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
 
 	log.Info("created Docker SSH client", "target", url)
 	return cli, nil
+}
+
+// newDockerClient returns a Docker client for host whose connections dial
+// makes. Each connection is watched (see watchedConn), so a load stops
+// reading the registry as soon as the tunnel drops (see streamLoad).
+func newDockerClient(host string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) (*client.Client, error) {
+	dial = watchDial(dial)
+	return client.New(
+		client.WithHTTPClient(&http.Client{
+			Transport: &http.Transport{DialContext: dial},
+		}),
+		client.WithHost(host),
+		client.WithDialContext(dial),
+	)
 }
 
 // sshOpts returns the OpenSSH options for the docker dial-stdio connection.
