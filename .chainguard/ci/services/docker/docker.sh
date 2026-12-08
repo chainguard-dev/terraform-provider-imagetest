@@ -8,10 +8,21 @@ if [ "$(id -u)" != 0 ]; then
   echo "docker service requires a root job" >&2
   exit 1
 fi
-# Guest init binds this path to scratch: Docker's overlay store cannot use
-# the erofs guest root's overlay as its upper filesystem.
+# DOCKER_IMAGE_STORE picks the image store: classic, on the overlay2 graph
+# driver, or containerd, on containerd's overlayfs snapshotter.
+case "${DOCKER_IMAGE_STORE:-classic}" in
+classic) store="--feature=containerd-snapshotter=false --storage-driver=overlay2" ;;
+containerd) store="--feature=containerd-snapshotter=true --storage-driver=overlayfs" ;;
+*)
+  echo "DOCKER_IMAGE_STORE=$DOCKER_IMAGE_STORE: want classic or containerd" >&2
+  exit 1
+  ;;
+esac
+# Guest init binds this path to scratch: Docker's overlay stores cannot use
+# the erofs guest root's overlay as their upper filesystem.
+# shellcheck disable=SC2086 # $store is two flags
 set -- dockerd --host=unix:///var/run/docker.sock \
-  --data-root=/var/lib/chainguard-microvm/docker --storage-driver=overlay2
+  --data-root=/var/lib/chainguard-microvm/docker $store
 for ca in /usr/local/share/ca-certificates/microvm-guest-ca-*.crt; do
   [ -f "$ca" ] || continue
   set -- "$@" --add-runtime=cg-trust=/usr/local/bin/cg-runc-trust --default-runtime=cg-trust
