@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http/httptrace"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -75,7 +78,13 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 		return err
 	}
 
-	img, err := remoteImage(ctx, ref, platform)
+	// Every registry read of this attempt, the layer reads that feed the
+	// archive among them, runs under readCtx. streamLoad cancels it when
+	// the Docker connection carrying the load fails or the request ends,
+	// so a read blocked on a stalled registry can't outlive the tunnel.
+	readCtx, cancelReads := context.WithCancel(ctx)
+	defer cancelReads()
+	img, err := remoteImage(readCtx, ref, platform)
 	if err != nil {
 		return err
 	}
@@ -99,7 +108,7 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 	}
 
 	start := time.Now()
-	sent, err := streamLoad(ctx, cli, tag, img)
+	sent, err := streamLoad(ctx, cli, tag, img, cancelReads)
 	elapsed := time.Since(start)
 	if err != nil {
 		log.Warn("image load failed", "image", ref.String(), "bytes", sent, "duration", elapsed.String(), "error", err)
@@ -334,7 +343,15 @@ func hasImage(ctx context.Context, cli *client.Client, tag name.Tag, digests ...
 // streamLoad writes img as an archive tagged tag (see writeArchive) into
 // the daemon's ImageLoad, without staging it on disk, and returns the bytes
 // sent. Layers are read from the registry as the archive is written.
-func streamLoad(ctx context.Context, cli *client.Client, tag name.Tag, img ggcrv1.Image) (int64, error) {
+//
+// cancelReads cancels the context img reads the registry under. It is
+// called as soon as the Docker connection carrying the load fails or
+// closes (see watchedConn), and when the request ends. Closing the pipe
+// alone can't stop a writer blocked in a registry read, and the request
+// doesn't end while it is blocked: net/http waits for the body read to
+// return before RoundTrip does, even once the connection is gone. Without
+// the cancel, a dropped tunnel would hold the load until ctx's deadline.
+func streamLoad(ctx context.Context, cli *client.Client, tag name.Tag, img ggcrv1.Image, cancelReads context.CancelFunc) (int64, error) {
 	pr, pw := io.Pipe()
 	body := &countingReader{r: pr}
 
@@ -345,16 +362,35 @@ func streamLoad(ctx context.Context, cli *client.Client, tag name.Tag, img ggcrv
 		written <- err
 	}()
 
+	loadDone := make(chan struct{})
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			c, ok := info.Conn.(*watchedConn)
+			if !ok {
+				return
+			}
+			go func() {
+				select {
+				case <-c.done:
+					cancelReads()
+				case <-loadDone:
+				}
+			}()
+		},
+	})
 	loadErr := func() error {
-		res, err := cli.ImageLoad(ctx, body, client.ImageLoadWithQuiet(true))
+		res, err := cli.ImageLoad(traced, body, client.ImageLoadWithQuiet(true))
 		if err != nil {
 			return fmt.Errorf("loading %s on the host: %w", tag, err)
 		}
 		defer res.Close()
 		return loadStreamError(res)
 	}()
+	close(loadDone)
 
-	// Unblock the writer if the daemon stopped reading, then wait for it.
+	// Stop the registry reads and unblock the writer if the daemon stopped
+	// reading, then wait for it.
+	cancelReads()
 	_ = pr.CloseWithError(errors.Join(loadErr, errors.New("image load ended")))
 	writeErr := <-written
 
@@ -366,6 +402,52 @@ func streamLoad(ctx context.Context, cli *client.Client, tag name.Tag, img ggcrv
 		return sent, fmt.Errorf("writing %s for the load: %w", tag, writeErr)
 	}
 	return sent, nil
+}
+
+// watchedConn is a Docker API connection that reports when it fails or
+// closes: done is closed on the first read or write error, or on Close.
+// Over the SSH tunnel, a dropped tunnel shows up as a read error, which
+// the HTTP transport's background read sees at once, even while it is
+// still waiting for a request body. streamLoad stops its registry reads
+// on it. The client's dialer wraps every connection in one (watchDial).
+type watchedConn struct {
+	net.Conn
+	once sync.Once
+	done chan struct{}
+}
+
+func (c *watchedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.fail()
+	}
+	return n, err
+}
+
+func (c *watchedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.fail()
+	}
+	return n, err
+}
+
+func (c *watchedConn) Close() error {
+	c.fail()
+	return c.Conn.Close()
+}
+
+func (c *watchedConn) fail() { c.once.Do(func() { close(c.done) }) }
+
+// watchDial wraps each connection dial makes in a watchedConn.
+func watchDial(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &watchedConn{Conn: c, done: make(chan struct{})}, nil
+	}
 }
 
 // writeArchive writes img to w, named tag, in the format docker save has

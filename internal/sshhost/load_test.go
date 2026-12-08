@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -77,7 +78,18 @@ type fakeDaemon struct {
 	failLoad string
 	// dropLoad answers a load with success but records nothing.
 	dropLoad bool
+	// dropConnOn, when set, makes a load read the archive until the
+	// channel closes, then close the connection without an answer, as a
+	// tunnel that drops does.
+	dropConnOn <-chan struct{}
+	// failEarlyOn, when set, makes a load read the archive until the
+	// channel closes, then answer with failLoad's error without reading
+	// on, as a daemon that runs out of space does.
+	failEarlyOn <-chan struct{}
 }
+
+// connKey keys the fake daemon's connection in a request's context.
+type connKey struct{}
 
 var apiVersionPrefix = regexp.MustCompile(`^/v[0-9.]+`)
 
@@ -146,6 +158,27 @@ func (d *fakeDaemon) lookup(ref string) (fakeImage, bool) {
 }
 
 func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
+	if d.dropConnOn != nil {
+		body := &countingReader{r: r.Body}
+		go func() { _, _ = io.Copy(io.Discard, body) }()
+		<-d.dropConnOn
+		waitIdle(body)
+		_ = r.Context().Value(connKey{}).(net.Conn).Close()
+		return
+	}
+	if d.failEarlyOn != nil {
+		// Without full duplex, net/http would read the rest of the body
+		// before sending the answer.
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex()
+		body := &countingReader{r: r.Body}
+		go func() { _, _ = io.Copy(io.Discard, body) }()
+		<-d.failEarlyOn
+		waitIdle(body)
+		_, _ = fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`+"\n", d.failLoad, d.failLoad)
+		_ = rc.Flush()
+		return
+	}
 	counted := &countingReader{r: r.Body}
 	tr := tar.NewReader(counted)
 	files := map[string][]byte{}
@@ -201,6 +234,18 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 	for n, img := range loaded {
 		d.images[n] = img
 		_, _ = fmt.Fprintf(w, `{"stream":"Loaded image: %s\n"}`+"\n", n)
+	}
+}
+
+// waitIdle returns once nothing has been read through r for 200ms: the
+// client has sent everything it had, and its body read is blocked.
+func waitIdle(r *countingReader) {
+	for last := int64(-1); ; time.Sleep(200 * time.Millisecond) {
+		n := r.n.Load()
+		if n == last {
+			return
+		}
+		last = n
 	}
 }
 
@@ -464,9 +509,14 @@ func fakeDaemonClient(t *testing.T, d *fakeDaemon) *client.Client {
 	if d.store == "" {
 		d.store = classicStore
 	}
-	srv := httptest.NewServer(d)
+	srv := httptest.NewUnstartedServer(d)
+	srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		return context.WithValue(ctx, connKey{}, c)
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
-	cli, err := client.New(client.WithHost("tcp://" + srv.Listener.Addr().String()))
+	// Built as dockerClient builds its client, over TCP instead of SSH.
+	cli, err := newDockerClient("tcp://"+srv.Listener.Addr().String(), (&net.Dialer{}).DialContext)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,6 +866,121 @@ func TestWriteArchive(t *testing.T) {
 	}
 }
 
+// TestLoadImageStalledRegistry stops the load while the archive writer is
+// blocked reading a layer from a registry that has stalled: either the
+// Docker connection drops, as a dropped tunnel does, or the daemon answers
+// with an error without reading on. Either way the load returns promptly,
+// with the daemon's error: the registry read is cancelled when the
+// connection fails or the request ends, rather than left to hold the
+// attempt, and the host lock, until the outer context's deadline. The
+// outer context here has none.
+func TestLoadImageStalledRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		daemon func(stalled <-chan struct{}) *fakeDaemon
+		// unwatched uses a client whose connections are not watched,
+		// so only the end of the request can cancel the read.
+		unwatched bool
+	}{
+		{"tunnel drops", func(stalled <-chan struct{}) *fakeDaemon {
+			return &fakeDaemon{arch: "arm64", dropConnOn: stalled}
+		}, false},
+		{"daemon answers early", func(stalled <-chan struct{}) *fakeDaemon {
+			return &fakeDaemon{arch: "arm64", failEarlyOn: stalled, failLoad: "no space left on device"}
+		}, false},
+		{"daemon answers early, unwatched client", func(stalled <-chan struct{}) *fakeDaemon {
+			return &fakeDaemon{arch: "arm64", failEarlyOn: stalled, failLoad: "no space left on device"}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, stalled := stallingRegistry(t)
+			d := tc.daemon(stalled)
+			cli := fakeDaemonClient(t, d)
+			if tc.unwatched {
+				var err error
+				if cli, err = client.New(client.WithHost(cli.DaemonHost())); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = cli.Close() })
+			}
+
+			// No deadline: only the cancel stops the blocked read.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- loadImage(ctx, cli, ref) }()
+
+			select {
+			case <-stalled:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the archive writer never reached the stalled layer")
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("loadImage() = nil, want the daemon's error")
+				}
+				t.Logf("loadImage() = %v", err)
+			case <-time.After(10 * time.Second):
+				cancel()
+				<-done
+				t.Fatal("loadImage() still blocked 10s after the daemon stopped reading: the stalled registry read was not cancelled")
+			}
+		})
+	}
+}
+
+// stallingRegistry pushes an arm64 image to an in-process registry that
+// serves half of its first layer, then sends nothing more until the
+// request is cancelled. It returns the image's by-digest reference and a
+// channel closed once a read has stalled.
+func stallingRegistry(t *testing.T) (name.Digest, <-chan struct{}) {
+	t.Helper()
+	img := ociImage(t, linuxARM64)
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalledLayer, err := layers[0].Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := layers[0].Size()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := registry.New()
+	stalled := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/blobs/"+stalledLayer.String()) {
+			reg.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, size/2))
+		_ = http.NewResponseController(w).Flush()
+		once.Do(func() { close(stalled) })
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(repo.Tag("latest"), img); err != nil {
+		t.Fatal(err)
+	}
+	d, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo.Digest(d.String()), stalled
+}
+
 // TestStreamLoadCountsBytes checks that the bytes streamLoad reports are
 // the bytes the daemon read.
 func TestStreamLoadCountsBytes(t *testing.T) {
@@ -827,7 +992,7 @@ func TestStreamLoadCountsBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sent, err := streamLoad(t.Context(), cli, tag, arm64)
+	sent, err := streamLoad(t.Context(), cli, tag, arm64, func() {})
 	if err != nil {
 		t.Fatalf("streamLoad() = %v", err)
 	}
