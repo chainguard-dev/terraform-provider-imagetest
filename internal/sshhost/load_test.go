@@ -542,12 +542,16 @@ func wantID(t *testing.T, store imageStore, img ggcrv1.Image) string {
 
 func TestLoadedName(t *testing.T) {
 	hex := strings.Repeat("a", 64)
+	hex512 := strings.Repeat("0123456789abcdef", 8)
 	for _, tc := range []struct {
 		ref, want string
 	}{
 		{"cgr.dev/chainguard/wolfi-base:latest", "cgr.dev/chainguard/wolfi-base:latest"},
 		{"123456789012.dkr.ecr.us-west-2.amazonaws.com/imagetest@sha256:" + hex, "123456789012.dkr.ecr.us-west-2.amazonaws.com/imagetest:imagetest-sha256-" + hex},
 		{"example.com/repo:v1@sha256:" + hex, "example.com/repo:imagetest-sha256-" + hex},
+		// "imagetest-sha512-" and 128 hex digits would be 145 characters,
+		// so the hex is cut to 111.
+		{"example.com/repo@sha512:" + hex512, "example.com/repo:imagetest-sha512-" + hex512[:111]},
 	} {
 		ref, err := name.ParseReference(tc.ref)
 		if err != nil {
@@ -557,9 +561,13 @@ func TestLoadedName(t *testing.T) {
 		if got.String() != tc.want {
 			t.Errorf("LoadedName(%s) = %s, want %s", tc.ref, got, tc.want)
 		}
-		// Docker limits a tag to 128 characters.
+		// Docker limits a tag to 128 characters, and the archive is named
+		// with Docker's own parser (writeArchive).
 		if len(got.TagStr()) > 128 {
 			t.Errorf("LoadedName(%s) tag is %d characters, over Docker's 128", tc.ref, len(got.TagStr()))
+		}
+		if _, err := reference.ParseNormalizedNamed(got.String()); err != nil {
+			t.Errorf("Docker can't parse LoadedName(%s) = %s: %v", tc.ref, got, err)
 		}
 	}
 
