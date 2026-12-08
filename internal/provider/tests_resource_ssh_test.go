@@ -380,7 +380,11 @@ func listenEgressCanary(t *testing.T) *egressCanary {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	c := &egressCanary{port: l.Addr().(*net.TCPAddr).Port}
+	addr, ok := l.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("listener address %v is not TCP", l.Addr())
+	}
+	c := &egressCanary{port: addr.Port}
 	go func() {
 		for {
 			conn, err := l.Accept()

@@ -166,7 +166,9 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 		go func() { _, _ = io.Copy(io.Discard, body) }()
 		<-d.dropConnOn
 		waitIdle(body)
-		_ = r.Context().Value(connKey{}).(net.Conn).Close()
+		if conn, ok := r.Context().Value(connKey{}).(net.Conn); ok {
+			_ = conn.Close()
+		}
 		return
 	}
 	if d.failEarlyOn != nil {
@@ -463,7 +465,7 @@ func testIndexRegistry(t *testing.T, entries ...indexEntry) (name.Digest, []ggcr
 	for _, e := range entries {
 		img := ociImage(t, e.config)
 		images = append(images, img)
-		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Descriptor: ggcrv1.Descriptor{Platform: e.listed}})
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Platform: e.listed})
 	}
 	if err := remote.WriteIndex(repo.Tag("latest"), idx); err != nil {
 		t.Fatal(err)
@@ -934,7 +936,7 @@ func TestLoadImageStalledRegistry(t *testing.T) {
 				t.Logf("loadImage() = %v", err)
 			case <-time.After(10 * time.Second):
 				cancel()
-				<-done
+				t.Logf("loadImage() after the test's cancel = %v", <-done)
 				t.Fatal("loadImage() still blocked 10s after the daemon stopped reading: the stalled registry read was not cancelled")
 			}
 		})
