@@ -1,25 +1,31 @@
 package sshhost
 
 import (
+	"archive/tar"
 	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/chainguard-dev/clog"
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/client"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // loadedTagPrefix starts the tag a by-digest image is loaded under. A
@@ -28,9 +34,14 @@ import (
 // registry.example/repo:imagetest-sha256-<hex>.
 const loadedTagPrefix = "imagetest-"
 
-// loadedName returns the name ref has in the host's daemon once it is
-// loaded: a tag as given, and a digest as a tag that carries the digest.
-func loadedName(ref name.Reference) name.Tag {
+// LoadedName returns the name ref has in the host's daemon once
+// LoadImagesOverSSH loads it: a tag as given, and a digest as a tag that
+// carries the digest. Neither image store can find a loaded image by the
+// digest it was read by: the classic store records a repo digest only on a
+// pull, and the containerd store names the loaded image by its tag. So the
+// test container runs from this name (containerImage), and the provider
+// gives it to the tests as each image's IMAGES ref.
+func LoadedName(ref name.Reference) name.Tag {
 	switch r := ref.(type) {
 	case name.Tag:
 		return r
@@ -44,18 +55,19 @@ func loadedName(ref name.Reference) name.Tag {
 // containerImage returns the name a test container is created from.
 func (h *Host) containerImage(ref name.Reference) string {
 	if h.LoadImagesOverSSH {
-		return loadedName(ref).String()
+		return LoadedName(ref).String()
 	}
 	return ref.String()
 }
 
 // loadImage copies ref into the host's daemon over the Docker tunnel. It
-// reads the image from its registry with the caller's keychain, for the
-// daemon's own platform, so no registry credential reaches the host. When
-// the daemon already has the image under its loaded name, with an ID that
-// is the image's config or manifest digest, nothing is sent. Otherwise the
-// image goes over as a docker-save tarball, streamed as it is read, and the
-// bytes sent and the time taken are logged.
+// reads the image from its registry with the caller's keychain, selecting
+// from a multi-arch index for the daemon's platform (see daemonPlatform and
+// selectManifest), so no registry credential reaches the host. When the
+// daemon already has the image under its loaded name, with an ID that is
+// the image's config or manifest digest, nothing is sent. Otherwise the
+// image goes over as a docker save archive (see writeArchive), streamed as
+// it is read, and the bytes sent and the time taken are logged.
 func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) error {
 	log := clog.FromContext(ctx)
 
@@ -64,13 +76,9 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 		return err
 	}
 
-	img, err := remote.Image(ref,
-		remote.WithContext(ctx),
-		remote.WithAuthFromKeychain(authn.DefaultKeychain),
-		remote.WithPlatform(platform),
-	)
+	img, err := remoteImage(ctx, ref, platform)
 	if err != nil {
-		return fmt.Errorf("reading %s from its registry: %w", ref, err)
+		return err
 	}
 	configDigest, err := img.ConfigName()
 	if err != nil {
@@ -81,7 +89,7 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 		return fmt.Errorf("reading %s manifest digest: %w", ref, err)
 	}
 
-	tag := loadedName(ref)
+	tag := LoadedName(ref)
 	present, err := hasImage(ctx, cli, tag, configDigest, manifestDigest)
 	if err != nil {
 		return err
@@ -100,7 +108,9 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 	}
 
 	// Check the result rather than trust the stream: an image under the
-	// loaded name with another ID means the load did not take.
+	// loaded name with another ID means the load did not take. The archive
+	// carries the registry's manifest, so the containerd store's ID is the
+	// manifest digest, as the classic store's is the config digest.
 	present, err = hasImage(ctx, cli, tag, configDigest, manifestDigest)
 	if err != nil {
 		return err
@@ -113,7 +123,7 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 		"image", ref.String(),
 		"loaded_as", tag.String(),
 		"digest", manifestDigest.String(),
-		"platform", platform.String(),
+		"platform", platforms.FormatAll(platform),
 		"bytes", sent,
 		"duration", elapsed.String(),
 		"mib_per_second", fmt.Sprintf("%.1f", float64(sent)/(1<<20)/max(elapsed.Seconds(), 0.001)),
@@ -121,18 +131,146 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 	return nil
 }
 
-// daemonPlatform returns the OS and architecture the daemon runs on, the
-// platform an image is read for. The daemon would select the same one from
-// a multi-arch index on a pull.
-func daemonPlatform(ctx context.Context, cli *client.Client) (ggcrv1.Platform, error) {
+// daemonPlatform returns the platform an image is selected for: the
+// daemon's OS and architecture, at the CPU variant every CPU of that
+// architecture runs. The Docker API reports no CPU variant, so an amd64
+// daemon is taken as amd64 (v1) and an arm64 one as arm64/v8. That is the
+// platform the containerd image store pulls for: containerd's DefaultSpec
+// has no variant on amd64, and arm64 Linux reports CPU architecture 8 on
+// every core. The classic store's pull also prefers a higher amd64 variant
+// the CPU supports (distribution.maximumSpec); this picks the baseline
+// image there instead, which the CPU also runs. A 32-bit arm daemon is
+// refused: its variant (v5, v6 or v7) decides which images run on it.
+func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, error) {
 	v, err := cli.ServerVersion(ctx, client.ServerVersionOptions{})
 	if err != nil {
-		return ggcrv1.Platform{}, fmt.Errorf("reading the daemon's platform: %w", err)
+		return ocispec.Platform{}, fmt.Errorf("reading the daemon's platform: %w", err)
 	}
 	if v.Os == "" || v.Arch == "" {
-		return ggcrv1.Platform{}, fmt.Errorf("the daemon reports no platform (os %q, arch %q)", v.Os, v.Arch)
+		return ocispec.Platform{}, fmt.Errorf("the daemon reports no platform (os %q, arch %q)", v.Os, v.Arch)
 	}
-	return ggcrv1.Platform{OS: v.Os, Architecture: v.Arch}, nil
+	p := platforms.Normalize(ocispec.Platform{OS: v.Os, Architecture: v.Arch})
+	if p.Architecture == "arm" {
+		return ocispec.Platform{}, fmt.Errorf("the daemon runs on %s, and the Docker API does not report its CPU variant, which decides the images it can run", platforms.Format(p))
+	}
+	return p, nil
+}
+
+// remoteImage reads ref from its registry with the caller's keychain. For
+// an index it selects the image for platform (see selectManifest), not
+// with remote.WithPlatform: that takes the first child whose OS and
+// architecture match, whatever its variant.
+func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform) (ggcrv1.Image, error) {
+	desc, err := remote.Get(ref,
+		remote.WithContext(ctx),
+		remote.WithAuthFromKeychain(authn.DefaultKeychain),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+	}
+	if !desc.MediaType.IsIndex() {
+		img, err := desc.Image()
+		if err != nil {
+			return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+		}
+		return img, nil
+	}
+	idx, err := desc.ImageIndex()
+	if err != nil {
+		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+	}
+	img, err := imageFromIndex(idx, platform)
+	if err != nil {
+		return nil, fmt.Errorf("selecting %s for the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
+	}
+	return img, nil
+}
+
+// errNoMatch is returned when an index has no image for the platform.
+var errNoMatch = errors.New("no image for the platform")
+
+// imageFromIndex returns the image idx has for platform, as Docker's pull
+// (distribution.pullManifestList) finds it: the matches in the order
+// selectManifest gives, skipping a nested index without a match and any
+// manifest type that is not an image or an index.
+func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Image, error) {
+	m, err := idx.IndexManifest()
+	if err != nil {
+		return nil, err
+	}
+	for _, desc := range selectManifest(m.Manifests, platform) {
+		switch {
+		case desc.MediaType.IsImage():
+			return idx.Image(desc.Digest)
+		case desc.MediaType.IsIndex():
+			child, err := idx.ImageIndex(desc.Digest)
+			if err != nil {
+				return nil, err
+			}
+			img, err := imageFromIndex(child, platform)
+			if errors.Is(err, errNoMatch) {
+				continue
+			}
+			return img, err
+		}
+	}
+	return nil, fmt.Errorf("%w: the index has %s", errNoMatch, indexPlatforms(m.Manifests))
+}
+
+// selectManifest returns the descriptors that can run on platform, best
+// first, as Docker's pull orders them (distribution.filterManifests):
+// those platforms.Only(platform) matches, plus any with no platform, in
+// the matcher's order of preference and then index order. A variant above
+// the platform's, such as amd64/v3 for an amd64 daemon, does not match.
+func selectManifest(manifests []ggcrv1.Descriptor, platform ocispec.Platform) []ggcrv1.Descriptor {
+	m := platforms.Only(platform)
+	var matches []ggcrv1.Descriptor
+	for _, desc := range manifests {
+		if p := ociPlatform(desc.Platform); p == nil || m.Match(*p) {
+			matches = append(matches, desc)
+		}
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		p1 := ociPlatform(matches[i].Platform)
+		if p1 == nil {
+			return false
+		}
+		p2 := ociPlatform(matches[j].Platform)
+		if p2 == nil {
+			return true
+		}
+		return m.Less(*p1, *p2)
+	})
+	return matches
+}
+
+func ociPlatform(p *ggcrv1.Platform) *ocispec.Platform {
+	if p == nil {
+		return nil
+	}
+	return &ocispec.Platform{
+		OS:           p.OS,
+		Architecture: p.Architecture,
+		Variant:      p.Variant,
+		OSVersion:    p.OSVersion,
+		OSFeatures:   p.OSFeatures,
+	}
+}
+
+// indexPlatforms lists the platforms in an index, for an error.
+func indexPlatforms(manifests []ggcrv1.Descriptor) string {
+	var ps []string
+	for _, desc := range manifests {
+		if p := ociPlatform(desc.Platform); p != nil {
+			ps = append(ps, platforms.FormatAll(*p))
+		} else {
+			ps = append(ps, "no platform")
+		}
+	}
+	if len(ps) == 0 {
+		return "no images"
+	}
+	return strings.Join(ps, ", ")
 }
 
 // hasImage reports whether the daemon has an image named tag whose ID is
@@ -156,16 +294,16 @@ func hasImage(ctx context.Context, cli *client.Client, tag name.Tag, digests ...
 	return false, nil
 }
 
-// streamLoad writes img as a docker-save tarball tagged tag into the
-// daemon's ImageLoad, without staging it on disk, and returns the bytes
-// sent. Layers are read from the registry as the tarball is written.
+// streamLoad writes img as an archive tagged tag (see writeArchive) into
+// the daemon's ImageLoad, without staging it on disk, and returns the bytes
+// sent. Layers are read from the registry as the archive is written.
 func streamLoad(ctx context.Context, cli *client.Client, tag name.Tag, img ggcrv1.Image) (int64, error) {
 	pr, pw := io.Pipe()
 	body := &countingReader{r: pr}
 
 	written := make(chan error, 1)
 	go func() {
-		err := tarball.Write(tag, img, pw)
+		err := writeArchive(pw, tag, img)
 		_ = pw.CloseWithError(err)
 		written <- err
 	}()
@@ -192,6 +330,157 @@ func streamLoad(ctx context.Context, cli *client.Client, tag name.Tag, img ggcrv
 	}
 	return sent, nil
 }
+
+// writeArchive writes img to w, named tag, in the format docker save has
+// written since Docker 25 (moby image/tarexport/save.go): an OCI image
+// layout, with index.json naming the image, and a manifest.json beside it.
+// Each image store reads its own half:
+//   - The classic store reads manifest.json (image/tarexport/load.go), so
+//     the image's ID is its config digest.
+//   - The containerd store reads the layout (containerd
+//     core/images/archive/importer.go). The registry's manifest goes over
+//     byte for byte, so the image's ID is its manifest digest. Given only
+//     manifest.json, the importer would write a manifest of its own, whose
+//     digest is neither.
+//
+// The blobs are the registry's: the manifest, the config and the layers as
+// stored, compressed.
+func writeArchive(w io.Writer, tag name.Tag, img ggcrv1.Image) error {
+	named, err := reference.ParseNormalizedNamed(tag.String())
+	if err != nil {
+		return fmt.Errorf("naming %s for the archive: %w", tag, err)
+	}
+	mediaType, err := img.MediaType()
+	if err != nil {
+		return err
+	}
+	rawManifest, err := img.RawManifest()
+	if err != nil {
+		return err
+	}
+	manifestDigest, err := img.Digest()
+	if err != nil {
+		return err
+	}
+	rawConfig, err := img.RawConfigFile()
+	if err != nil {
+		return err
+	}
+	configDigest, err := img.ConfigName()
+	if err != nil {
+		return err
+	}
+	layers, err := img.Layers()
+	if err != nil {
+		return err
+	}
+
+	blobPath := func(h ggcrv1.Hash) string { return "blobs/" + h.Algorithm + "/" + h.Hex }
+
+	index, err := json.Marshal(ocispec.Index{
+		SchemaVersion: 2,
+		MediaType:     ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{{
+			MediaType: string(mediaType),
+			Digest:    digestOf(manifestDigest),
+			Size:      int64(len(rawManifest)),
+			Annotations: map[string]string{
+				// containerd names the image after this (client/import.go).
+				"io.containerd.image.name": named.String(),
+				ocispec.AnnotationRefName:  tag.TagStr(),
+			},
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	layerPaths := make([]string, 0, len(layers))
+	for _, l := range layers {
+		d, err := l.Digest()
+		if err != nil {
+			return err
+		}
+		layerPaths = append(layerPaths, blobPath(d))
+	}
+	manifest, err := json.Marshal([]struct {
+		Config   string
+		RepoTags []string
+		Layers   []string
+	}{{
+		Config:   blobPath(configDigest),
+		RepoTags: []string{named.String()},
+		Layers:   layerPaths,
+	}})
+	if err != nil {
+		return err
+	}
+
+	tw := tar.NewWriter(w)
+	dir := func(name string) error {
+		return tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0o755})
+	}
+	file := func(name string, data []byte) error {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(data))}); err != nil {
+			return err
+		}
+		_, err := tw.Write(data)
+		return err
+	}
+	if err := dir("blobs/"); err != nil {
+		return err
+	}
+	if err := dir("blobs/" + manifestDigest.Algorithm + "/"); err != nil {
+		return err
+	}
+	if err := file(ocispec.ImageLayoutFile, []byte(`{"imageLayoutVersion":"`+ocispec.ImageLayoutVersion+`"}`)); err != nil {
+		return err
+	}
+	if err := file(ocispec.ImageIndexFile, index); err != nil {
+		return err
+	}
+	if err := file("manifest.json", manifest); err != nil {
+		return err
+	}
+	if err := file(blobPath(manifestDigest), rawManifest); err != nil {
+		return err
+	}
+	if err := file(blobPath(configDigest), rawConfig); err != nil {
+		return err
+	}
+	written := []string{blobPath(manifestDigest), blobPath(configDigest)}
+	for i, l := range layers {
+		if slices.Contains(written, layerPaths[i]) {
+			continue
+		}
+		if err := writeLayer(tw, layerPaths[i], l); err != nil {
+			return err
+		}
+		written = append(written, layerPaths[i])
+	}
+	return tw.Close()
+}
+
+// writeLayer writes a layer's compressed blob into the archive as name.
+func writeLayer(tw *tar.Writer, name string, l ggcrv1.Layer) error {
+	size, err := l.Size()
+	if err != nil {
+		return err
+	}
+	rc, err := l.Compressed()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: size}); err != nil {
+		return err
+	}
+	if _, err := io.Copy(tw, rc); err != nil {
+		return fmt.Errorf("writing layer %s: %w", name, err)
+	}
+	return nil
+}
+
+func digestOf(h ggcrv1.Hash) digest.Digest { return digest.Digest(h.String()) }
 
 // loadStreamError reads the ImageLoad response stream to its end and
 // returns the first error it reports. The API answers a load with 200 and

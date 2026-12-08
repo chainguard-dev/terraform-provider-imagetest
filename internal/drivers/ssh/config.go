@@ -47,8 +47,9 @@ type Config struct {
 	// LoadImagesOverSSH reads each image from its registry with the
 	// caller's keychain and loads it into the host's daemon over the Docker
 	// tunnel, so no registry credential reaches the host. An image the
-	// daemon already has is not sent again. It can't be set with
-	// PullECRWithHostCredentials.
+	// daemon already has is not sent again. A by-digest image is loaded
+	// under sshhost.LoadedName, the name the tests then get as its IMAGES
+	// ref. It can't be set with PullECRWithHostCredentials.
 	LoadImagesOverSSH bool
 
 	// Commands run on the host on failure, see Diagnose.

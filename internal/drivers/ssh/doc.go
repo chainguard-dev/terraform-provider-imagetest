@@ -56,16 +56,21 @@
 //     host with the host's own AWS credentials through
 //     docker-credential-ecr-login, which caches the ECR token under the
 //     host user's home. With Config.LoadImagesOverSSH, the driver reads
-//     each image from its registry with the caller's keychain, for the
-//     daemon's own OS and architecture, and loads it over the Docker
-//     tunnel as a docker-save tarball. No credential reaches the host. An
+//     each image from its registry with the caller's keychain and loads it
+//     over the Docker tunnel, in the archive format docker save writes,
+//     which both of Docker's image stores read. From a multi-arch index it
+//     takes the image Docker's pull would for the daemon's OS and
+//     architecture at its baseline CPU variant (amd64 v1, arm64 v8): the
+//     Docker API reports no variant. No credential reaches the host. An
 //     image whose config or manifest digest the daemon already has under
 //     its loaded name is not sent again, and each load logs its bytes and
 //     time. A by-digest image is loaded under the tag
-//     imagetest-sha256-<hex> in its repository, since a loaded image has
-//     no RepoDigests, and its test container runs from that tag. Images
-//     are pulled as given, by digest, never with a platform override: the
-//     daemon's own platform is selected from a multi-arch index.
+//     imagetest-sha256-<hex> in its repository, since neither store finds
+//     a loaded image by the digest it was read by. Its test container
+//     runs from that tag, and the provider gives the tests that tag as the
+//     image's IMAGES ref. Otherwise images are pulled as given, by digest,
+//     never with a platform override: the daemon's own platform is
+//     selected from a multi-arch index.
 //
 // # Phase: Run
 //
