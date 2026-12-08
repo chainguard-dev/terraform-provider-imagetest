@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -157,9 +156,11 @@ func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, 
 }
 
 // remoteImage reads ref from its registry with the caller's keychain. For
-// an index it selects the image for platform (see selectManifest), not
+// an index it selects the image for platform (see imageFromIndex), not
 // with remote.WithPlatform: that takes the first child whose OS and
-// architecture match, whatever its variant.
+// architecture match, whatever its variant. A single image is checked the
+// same way, by its config (see configMatches), so an image for another
+// platform fails here, before anything is sent.
 func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform) (ggcrv1.Image, error) {
 	desc, err := remote.Get(ref,
 		remote.WithContext(ctx),
@@ -172,6 +173,9 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 		img, err := desc.Image()
 		if err != nil {
 			return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+		}
+		if err := configMatches(img, platform); err != nil {
+			return nil, fmt.Errorf("%s can't run on the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
 		}
 		return img, nil
 	}
@@ -190,18 +194,31 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 var errNoMatch = errors.New("no image for the platform")
 
 // imageFromIndex returns the image idx has for platform, as Docker's pull
-// (distribution.pullManifestList) finds it: the matches in the order
-// selectManifest gives, skipping a nested index without a match and any
-// manifest type that is not an image or an index.
+// (distribution.pullManifestList) finds it: the first of the candidates
+// selectManifest gives whose config is for the platform too (see
+// configMatches), skipping a nested index without a match and any
+// manifest type that is not an image or an index. A child the index lists
+// with no platform is chosen only by its config.
 func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Image, error) {
 	m, err := idx.IndexManifest()
 	if err != nil {
 		return nil, err
 	}
+	var skipped []string
 	for _, desc := range selectManifest(m.Manifests, platform) {
 		switch {
 		case desc.MediaType.IsImage():
-			return idx.Image(desc.Digest)
+			img, err := idx.Image(desc.Digest)
+			if err != nil {
+				return nil, err
+			}
+			if err := configMatches(img, platform); errors.Is(err, errNoMatch) {
+				skipped = append(skipped, fmt.Sprintf("%s (%v)", desc.Digest, err))
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			return img, nil
 		case desc.MediaType.IsIndex():
 			child, err := idx.ImageIndex(desc.Digest)
 			if err != nil {
@@ -214,34 +231,54 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Im
 			return img, err
 		}
 	}
-	return nil, fmt.Errorf("%w: the index has %s", errNoMatch, indexPlatforms(m.Manifests))
+	err = fmt.Errorf("%w: the index has %s", errNoMatch, indexPlatforms(m.Manifests))
+	if len(skipped) > 0 {
+		err = fmt.Errorf("%w; skipped %s", err, strings.Join(skipped, ", "))
+	}
+	return nil, err
 }
 
-// selectManifest returns the descriptors that can run on platform, best
-// first, as Docker's pull orders them (distribution.filterManifests):
-// those platforms.Only(platform) matches, plus any with no platform, in
-// the matcher's order of preference and then index order. A variant above
-// the platform's, such as amd64/v3 for an amd64 daemon, does not match.
+// selectManifest returns the descriptors of an index that may run on
+// platform, in index order: those platforms.OnlyStrict(platform) matches,
+// then any with no platform, which configMatches then decides on.
+// OnlyStrict takes the same architecture at the same variant: amd64 (v1)
+// for an amd64 daemon, arm64 (v8) for an arm64 one. platforms.Only, which
+// Docker's pull uses, also takes 386 for amd64, and arm/v8 down to arm/v5
+// for arm64. Neither is safe to assume: an amd64 kernel can be built
+// without 32-bit support, and Neoverse V2 cores, the GH200's, run no
+// 32-bit code at EL0. A variant above the platform's, such as amd64/v3,
+// never matches.
 func selectManifest(manifests []ggcrv1.Descriptor, platform ocispec.Platform) []ggcrv1.Descriptor {
-	m := platforms.Only(platform)
-	var matches []ggcrv1.Descriptor
+	m := platforms.OnlyStrict(platform)
+	var matches, unknown []ggcrv1.Descriptor
 	for _, desc := range manifests {
-		if p := ociPlatform(desc.Platform); p == nil || m.Match(*p) {
+		switch p := ociPlatform(desc.Platform); {
+		case p == nil:
+			unknown = append(unknown, desc)
+		case m.Match(*p):
 			matches = append(matches, desc)
 		}
 	}
-	sort.SliceStable(matches, func(i, j int) bool {
-		p1 := ociPlatform(matches[i].Platform)
-		if p1 == nil {
-			return false
-		}
-		p2 := ociPlatform(matches[j].Platform)
-		if p2 == nil {
-			return true
-		}
-		return m.Less(*p1, *p2)
-	})
-	return matches
+	return append(matches, unknown...)
+}
+
+// configMatches returns nil if img's config is for platform, under the
+// same rule as selectManifest, and an error wrapping errNoMatch if not.
+// The index's descriptor platform is the index's claim; the config is the
+// image's own. A config with no OS or architecture does not match.
+func configMatches(img ggcrv1.Image, platform ocispec.Platform) error {
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("reading the image config: %w", err)
+	}
+	p := ocispec.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}
+	if p.OS == "" || p.Architecture == "" {
+		return fmt.Errorf("%w: its config names no platform (os %q, architecture %q)", errNoMatch, p.OS, p.Architecture)
+	}
+	if !platforms.OnlyStrict(platform).Match(p) {
+		return fmt.Errorf("%w: its config is for %s", errNoMatch, platforms.FormatAll(p))
+	}
+	return nil
 }
 
 func ociPlatform(p *ggcrv1.Platform) *ocispec.Platform {

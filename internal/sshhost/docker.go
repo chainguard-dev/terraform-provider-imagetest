@@ -274,8 +274,9 @@ func hostPullScript(ref name.Reference) ([]string, error) {
 // set, or loaded over the tunnel when LoadImagesOverSSH is set. References
 // are pulled as given (by digest when the caller resolved one) and never
 // with a platform override: the daemon's own platform is selected from a
-// multi-arch index, or for a load, the image Docker's pull would select
-// for the daemon's baseline CPU variant (see daemonPlatform).
+// multi-arch index, or for a load, the image for exactly the daemon's
+// platform at its baseline CPU variant (see daemonPlatform and
+// selectManifest).
 func (h *Host) PrePullImages(ctx context.Context, images []string) error {
 	if len(images) == 0 {
 		return nil

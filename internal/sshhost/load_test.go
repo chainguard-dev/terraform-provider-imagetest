@@ -370,26 +370,52 @@ func ociImage(t *testing.T, platform ggcrv1.Platform) ggcrv1.Image {
 	return img
 }
 
+// testRepo returns a repository in a new in-process registry.
+func testRepo(t *testing.T) name.Repository {
+	t.Helper()
+	srv := httptest.NewServer(registry.New())
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
+
+// indexEntry is an image in a test index: the platform the index lists for
+// it, nil for none, and the platform its config names.
+type indexEntry struct {
+	listed *ggcrv1.Platform
+	config ggcrv1.Platform
+}
+
+// listed is an index entry whose listed platform is its config's.
+func listed(p ggcrv1.Platform) indexEntry { return indexEntry{listed: &p, config: p} }
+
 // testRegistry pushes an OCI index with an image for each platform, in
 // order, to an in-process registry. It returns the index's by-digest
 // reference and the images in the same order.
 func testRegistry(t *testing.T, ps ...ggcrv1.Platform) (name.Digest, []ggcrv1.Image) {
 	t.Helper()
-	srv := httptest.NewServer(registry.New())
-	t.Cleanup(srv.Close)
-
-	host := strings.TrimPrefix(srv.URL, "http://")
-	repo, err := name.NewRepository(host + "/imagetest/gpu-image")
-	if err != nil {
-		t.Fatal(err)
+	entries := make([]indexEntry, 0, len(ps))
+	for _, p := range ps {
+		entries = append(entries, listed(p))
 	}
+	return testIndexRegistry(t, entries...)
+}
 
+// testIndexRegistry pushes an OCI index of entries, in order, to an
+// in-process registry. It returns the index's by-digest reference and the
+// images in the same order.
+func testIndexRegistry(t *testing.T, entries ...indexEntry) (name.Digest, []ggcrv1.Image) {
+	t.Helper()
+	repo := testRepo(t)
 	var images []ggcrv1.Image
 	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
-	for _, p := range ps {
-		img := ociImage(t, p)
+	for _, e := range entries {
+		img := ociImage(t, e.config)
 		images = append(images, img)
-		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Platform: &p})
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Descriptor: ggcrv1.Descriptor{Platform: e.listed}})
 	}
 	if err := remote.WriteIndex(repo.Tag("latest"), idx); err != nil {
 		t.Fatal(err)
@@ -399,6 +425,22 @@ func testRegistry(t *testing.T, ps ...ggcrv1.Platform) (name.Digest, []ggcrv1.Im
 		t.Fatal(err)
 	}
 	return repo.Digest(d.String()), images
+}
+
+// testImageRegistry pushes a single image, not an index, for platform to an
+// in-process registry, and returns its by-digest reference.
+func testImageRegistry(t *testing.T, platform ggcrv1.Platform) (name.Digest, ggcrv1.Image) {
+	t.Helper()
+	repo := testRepo(t)
+	img := ociImage(t, platform)
+	if err := remote.Write(repo.Tag("latest"), img); err != nil {
+		t.Fatal(err)
+	}
+	d, err := img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo.Digest(d.String()), img
 }
 
 var (
@@ -594,30 +636,46 @@ func TestLoadImageAlreadyPresent(t *testing.T) {
 
 // TestLoadImagePlatform checks which image of an index is loaded. The
 // Docker API reports no CPU variant, so the daemon's architecture is taken
-// at its baseline (amd64 v1, arm64 v8), and an image for a higher variant
-// is never chosen, wherever it is in the index.
+// at its baseline (amd64 v1, arm64 v8), and only an image for exactly that
+// is chosen: never a higher variant, nor another architecture the CPU may
+// or may not run (386 on amd64, 32-bit arm on arm64), wherever it is in the
+// index. A child the index lists with no platform, or lists wrongly, is
+// judged by its config.
 func TestLoadImagePlatform(t *testing.T) {
 	amd64v3 := ggcrv1.Platform{OS: "linux", Architecture: "amd64", Variant: "v3"}
 	arm64v9 := ggcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v9"}
 	arm64v8 := ggcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	armv7 := ggcrv1.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}
 	i386 := ggcrv1.Platform{OS: "linux", Architecture: "386"}
+	unlisted := func(config ggcrv1.Platform) indexEntry { return indexEntry{config: config} }
+	mislisted := func(listedAs, config ggcrv1.Platform) indexEntry {
+		return indexEntry{listed: &listedAs, config: config}
+	}
 
 	for _, tc := range []struct {
 		name  string
 		arch  string
-		index []ggcrv1.Platform
+		index []indexEntry
 		want  int // the image loaded, or -1 for an error
 	}{
-		{"amd64/v3 listed before amd64", "amd64", []ggcrv1.Platform{amd64v3, linuxAMD64, linuxARM64}, 1},
-		{"only amd64/v3 for amd64", "amd64", []ggcrv1.Platform{amd64v3, linuxARM64}, -1},
-		{"arm64/v9 listed before arm64/v8", "arm64", []ggcrv1.Platform{arm64v9, arm64v8, linuxAMD64}, 1},
-		{"arm64 with no variant is v8", "arm64", []ggcrv1.Platform{arm64v9, linuxARM64}, 1},
-		{"amd64 preferred to 386", "amd64", []ggcrv1.Platform{i386, linuxAMD64}, 1},
-		{"no image for the daemon's architecture", "s390x", []ggcrv1.Platform{linuxAMD64, linuxARM64}, -1},
-		{"32-bit arm daemon", "arm", []ggcrv1.Platform{{OS: "linux", Architecture: "arm", Variant: "v7"}}, -1},
+		{"amd64/v3 listed before amd64", "amd64", []indexEntry{listed(amd64v3), listed(linuxAMD64), listed(linuxARM64)}, 1},
+		{"only amd64/v3 for amd64", "amd64", []indexEntry{listed(amd64v3), listed(linuxARM64)}, -1},
+		{"arm64/v9 listed before arm64/v8", "arm64", []indexEntry{listed(arm64v9), listed(arm64v8), listed(linuxAMD64)}, 1},
+		{"arm64 with no variant is v8", "arm64", []indexEntry{listed(arm64v9), listed(linuxARM64)}, 1},
+		{"amd64 preferred to 386", "amd64", []indexEntry{listed(i386), listed(linuxAMD64)}, 1},
+		{"only 386 for amd64", "amd64", []indexEntry{listed(i386), listed(linuxARM64)}, -1},
+		{"arm/v7 listed before arm64", "arm64", []indexEntry{listed(armv7), listed(linuxARM64)}, 1},
+		{"only arm/v7 for arm64", "arm64", []indexEntry{listed(armv7), listed(linuxAMD64)}, -1},
+		{"unlisted amd64/v3 before unlisted amd64", "amd64", []indexEntry{unlisted(amd64v3), unlisted(linuxAMD64)}, 1},
+		{"unlisted amd64/v3 only", "amd64", []indexEntry{unlisted(amd64v3), listed(linuxARM64)}, -1},
+		{"unlisted arm/v7 only for arm64", "arm64", []indexEntry{unlisted(armv7)}, -1},
+		{"unlisted config with no platform", "amd64", []indexEntry{unlisted(ggcrv1.Platform{})}, -1},
+		{"listed amd64 with an amd64/v3 config", "amd64", []indexEntry{mislisted(linuxAMD64, amd64v3), listed(linuxAMD64)}, 1},
+		{"no image for the daemon's architecture", "s390x", []indexEntry{listed(linuxAMD64), listed(linuxARM64)}, -1},
+		{"32-bit arm daemon", "arm", []indexEntry{listed(armv7)}, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ref, images := testRegistry(t, tc.index...)
+			ref, images := testIndexRegistry(t, tc.index...)
 			d := &fakeDaemon{arch: tc.arch}
 			cli := fakeDaemonClient(t, d)
 
@@ -636,7 +694,50 @@ func TestLoadImagePlatform(t *testing.T) {
 			}
 			img, _ := d.lookup(LoadedName(ref).String())
 			if want := wantID(t, classicStore, images[tc.want]); img.ID != want {
-				t.Errorf("loaded the image for %+v, want the one for %+v", img.Platform, tc.index[tc.want])
+				t.Errorf("loaded the image for %+v, want the one for %+v", img.Platform, tc.index[tc.want].config)
+			}
+		})
+	}
+}
+
+// TestLoadImageSingleManifest checks a reference to an image, not an
+// index: its config decides whether it can run on the daemon, and one
+// that can't is refused before anything is sent.
+func TestLoadImageSingleManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		arch     string
+		platform ggcrv1.Platform
+		wantErr  bool
+	}{
+		{"amd64 on amd64", "amd64", linuxAMD64, false},
+		{"arm64/v8 on arm64", "arm64", ggcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}, false},
+		{"amd64/v3 on amd64", "amd64", ggcrv1.Platform{OS: "linux", Architecture: "amd64", Variant: "v3"}, true},
+		{"arm/v7 on arm64", "arm64", ggcrv1.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}, true},
+		{"386 on amd64", "amd64", ggcrv1.Platform{OS: "linux", Architecture: "386"}, true},
+		{"arm64 on amd64", "amd64", linuxARM64, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, img := testImageRegistry(t, tc.platform)
+			d := &fakeDaemon{arch: tc.arch}
+			cli := fakeDaemonClient(t, d)
+
+			err := loadImage(t.Context(), cli, ref)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("loadImage() = nil, want an error")
+				}
+				if d.loads != 0 {
+					t.Errorf("loads = %d, want 0: nothing is sent for an image that can't run", d.loads)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
+			got, _ := d.lookup(LoadedName(ref).String())
+			if want := wantID(t, classicStore, img); got.ID != want {
+				t.Errorf("daemon has %s as %q, want %s", LoadedName(ref), got.ID, want)
 			}
 		})
 	}
