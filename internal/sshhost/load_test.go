@@ -13,9 +13,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -1028,32 +1031,74 @@ func TestPullImageLoads(t *testing.T) {
 	}
 }
 
-// TestLoadImageDocker loads an image into a real Docker daemon, with
-// whichever image store it runs, and makes the lookups a GPU test makes
-// through the Docker socket: an inspect and a container create from the
-// IMAGES reference. The daemon never reaches the registry, which is in
-// this process. Skips when no daemon is reachable.
-func TestLoadImageDocker(t *testing.T) {
-	cli, err := client.New(client.FromEnv)
-	if err != nil {
-		t.Skipf("no docker client: %v", err)
+// imageStoreEnv names the image store TestLoadImageDocker's daemon must
+// run, classic or containerd. When it is set, a missing daemon fails the
+// test instead of skipping it, so a CI job can't pass without running it.
+const imageStoreEnv = "IMAGETEST_DOCKER_IMAGE_STORE"
+
+// daemonImageStore returns the image store a daemon runs: containerd when
+// containerd's snapshotter backs its images, classic otherwise.
+func daemonImageStore(info system.Info) imageStore {
+	for _, kv := range info.DriverStatus {
+		if kv[0] == "driver-type" && kv[1] == "io.containerd.snapshotter.v1" {
+			return containerdStore
+		}
 	}
-	defer cli.Close()
+	return classicStore
+}
+
+// TestLoadImageDocker loads an image into a real Docker daemon, with
+// whichever image store it runs (IMAGETEST_DOCKER_IMAGE_STORE pins one),
+// twice: the first load sends the archive, and the second finds the image
+// already on the host and sends nothing. It then makes the lookups a GPU
+// test makes through the Docker socket: an inspect and a container create
+// from the IMAGES reference. The daemon never reaches the registry, which
+// is in this process. Skips when no daemon is reachable, unless
+// IMAGETEST_DOCKER_IMAGE_STORE is set.
+func TestLoadImageDocker(t *testing.T) {
+	wantStore := imageStore(os.Getenv(imageStoreEnv))
+	switch wantStore {
+	case "", classicStore, containerdStore:
+	default:
+		t.Fatalf("%s=%q, want %q or %q", imageStoreEnv, wantStore, classicStore, containerdStore)
+	}
+	skip := t.Skipf
+	if wantStore != "" {
+		skip = t.Fatalf
+	}
+
+	// Count the archives sent: every POST to /images/load.
+	var uploads atomic.Int32
+	cli, err := client.New(client.FromEnv, client.WithHTTPRequestHook(func(r *http.Request) error {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/images/load") {
+			uploads.Add(1)
+		}
+		return nil
+	}))
+	if err != nil {
+		skip("no docker client: %v", err)
+	}
+	// Registered first, so it runs after the removals below.
+	t.Cleanup(func() { _ = cli.Close() })
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
-		t.Skipf("docker daemon not reachable: %v", err)
+		skip("docker daemon not reachable: %v", err)
 	}
 	platform, err := daemonPlatform(ctx, cli)
 	if err != nil {
-		t.Skipf("daemon platform: %v", err)
+		skip("daemon platform: %v", err)
 	}
 	info, err := cli.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("daemon %s, storage driver %s, driver status %v", platforms.FormatAll(platform), info.Info.Driver, info.Info.DriverStatus)
+	store := daemonImageStore(info.Info)
+	t.Logf("daemon %s, %s image store, storage driver %s, driver status %v", platforms.FormatAll(platform), store, info.Info.Driver, info.Info.DriverStatus)
+	if wantStore != "" && store != wantStore {
+		t.Fatalf("the daemon runs the %s image store, want %s (%s)", store, wantStore, imageStoreEnv)
+	}
 
 	// A higher variant first, then the daemon's baseline, then another
 	// architecture.
@@ -1067,32 +1112,27 @@ func TestLoadImageDocker(t *testing.T) {
 	if own.Architecture == "arm64" {
 		other = linuxAMD64
 	}
-	ref, images := testRegistry(t, higher, own, other)
+	ref, _ := testRegistry(t, higher, own, other)
 	tag := LoadedName(ref)
-	t.Cleanup(func() {
-		_, _ = cli.ImageRemove(context.WithoutCancel(ctx), tag.String(), client.ImageRemoveOptions{Force: true})
+	dockerCleanup(t, "image "+tag.String(), func(ctx context.Context) error {
+		_, err := cli.ImageRemove(ctx, tag.String(), client.ImageRemoveOptions{Force: true})
+		return err
 	})
 
 	if err := loadImage(ctx, cli, ref); err != nil {
 		t.Fatalf("loadImage() = %v", err)
 	}
-
-	// The driver's own check, which a second load makes first: true skips
-	// the load.
-	config, err := images[1].ConfigName()
-	if err != nil {
-		t.Fatal(err)
+	if n := uploads.Load(); n != 1 {
+		t.Fatalf("the first loadImage sent %d archives, want 1", n)
 	}
-	manifest, err := images[1].Digest()
-	if err != nil {
-		t.Fatal(err)
+	// The second load is the warm-cache path a second run on the host
+	// takes: the daemon reports the image under its loaded name with the
+	// ID this store gives it, so no archive is sent.
+	if err := loadImage(ctx, cli, ref); err != nil {
+		t.Fatalf("second loadImage() = %v", err)
 	}
-	present, err := hasImage(ctx, cli, tag, config, manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !present {
-		t.Errorf("after the load, the daemon has %s with an ID other than %s or %s: a second load would send it again", tag, config, manifest)
+	if n := uploads.Load(); n != 1 {
+		t.Errorf("after a second loadImage, %d archives were sent, want 1: the %s store's image was not recognized as already on the host", n, store)
 	}
 
 	// The GPU canary inspects, then runs, the IMAGES reference.
@@ -1109,9 +1149,96 @@ func TestLoadImageDocker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating a container from the IMAGES reference %s: %v", tag, err)
 	}
-	_, _ = cli.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
+	dockerCleanup(t, "container "+created.ID, func(ctx context.Context) error {
+		_, err := cli.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
+		return err
+	})
 
 	if _, err := cli.ImageInspect(ctx, ref.String()); !cerrdefs.IsNotFound(err) {
 		t.Errorf("inspecting the registry reference %s = %v, want not found on a daemon that never pulled it", ref, err)
+	}
+}
+
+// cleanupTimeout bounds each removal dockerCleanup registers.
+const cleanupTimeout = 30 * time.Second
+
+// dockerCleanup removes a Docker resource at the end of the test (see
+// runCleanup), and reports a failure.
+func dockerCleanup(t *testing.T, what string, remove func(context.Context) error) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := runCleanup(cleanupTimeout, remove); err != nil {
+			t.Errorf("removing %s: %v", what, err)
+		}
+	})
+}
+
+// runCleanup runs remove with a context of its own, bounded by timeout:
+// the test's context is cancelled before cleanups run, and the Docker
+// client has no request timeout, so a daemon that stopped answering would
+// otherwise hold the test indefinitely. A resource already gone is not a
+// failure.
+func runCleanup(timeout time.Duration, remove func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := remove(ctx); err != nil && !cerrdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// TestRunCleanup checks runCleanup against a daemon that never answers,
+// one that has already removed the resource, and one that fails.
+func TestRunCleanup(t *testing.T) {
+	// Closed when the test ends, so a handler that never answers lets the
+	// server close even if runCleanup is not bounded.
+	stop := make(chan struct{})
+	stopOnce := sync.OnceFunc(func() { close(stop) })
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+		wantErr bool
+	}{
+		{"daemon stops answering", func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-stop:
+			}
+		}, true},
+		{"already removed", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `{"message":"No such image"}`)
+		}, false},
+		{"removal fails", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprint(w, `{"message":"image is in use"}`)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+			t.Cleanup(stopOnce)
+			cli, err := client.New(client.WithHost("tcp://" + srv.Listener.Addr().String()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cli.Close() })
+
+			done := make(chan error, 1)
+			go func() {
+				done <- runCleanup(500*time.Millisecond, func(ctx context.Context) error {
+					_, err := cli.ImageRemove(ctx, "example.com/repo:tag", client.ImageRemoveOptions{Force: true})
+					return err
+				})
+			}()
+			select {
+			case err := <-done:
+				if (err != nil) != tc.wantErr {
+					t.Errorf("runCleanup() = %v, want an error: %t", err, tc.wantErr)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("runCleanup() still running 10s in, past its 500ms bound")
+			}
+		})
 	}
 }
