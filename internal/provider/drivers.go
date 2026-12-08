@@ -1132,9 +1132,10 @@ var driverResourceSchemaSSH = schema.SingleNestedAttribute{
 			Required: true,
 		},
 		"load_images_over_ssh": schema.BoolAttribute{
-			Description: "Read each image under test from its registry with the caller's credentials, for the daemon's OS and architecture, and load it into the host's daemon over the SSH tunnel as a docker-save tarball, instead of having the daemon pull it. " +
+			Description: "Read each image under test from its registry with the caller's credentials and load it into the host's daemon over the SSH tunnel, in the archive format `docker save` writes, instead of having the daemon pull it. " +
+				"From a multi-arch index it takes the image Docker's pull would for the daemon's OS and architecture at its baseline CPU variant (amd64 v1, arm64 v8), since the Docker API reports no variant; a 32-bit arm daemon is refused. " +
 				"No registry credential reaches the host, so it needs none of its own. An image the daemon already has, by config or manifest digest, is not sent again; otherwise the whole image is sent, and each load logs its bytes and time. " +
-				"A by-digest image is loaded under the tag `imagetest-sha256-<hex>` in its repository, since a loaded image has no repo digest, and the test container runs from that tag. " +
+				"A by-digest image is loaded under the tag `imagetest-sha256-<hex>` in its repository, since neither Docker image store finds a loaded image by the digest it was read by. The test container runs from that tag, and each image's `ref` in the tests' `IMAGES` is that tag, so a test that inspects or runs it through the host's Docker socket finds it; `digest` is still the image's digest. " +
 				"Can't be set with `pull_ecr_with_host_credentials` (default: false).",
 			Optional: true,
 		},

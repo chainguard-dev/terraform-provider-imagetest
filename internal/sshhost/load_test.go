@@ -2,6 +2,10 @@ package sshhost
 
 import (
 	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,7 +16,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
@@ -20,18 +28,47 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
+// imageStore is the Docker image store a fakeDaemon models.
+type imageStore string
+
+const (
+	// classicStore reads a load's manifest.json, and an image's ID is its
+	// config digest (moby image/tarexport/load.go). Only a pull records a
+	// repo digest, so a loaded image is found only by tag.
+	classicStore imageStore = "classic"
+	// containerdStore reads a load as containerd's importer does
+	// (containerd core/images/archive/importer.go): an OCI layout as given,
+	// and otherwise a manifest it writes itself from manifest.json. An
+	// image's ID is its target manifest's digest, and a name@digest
+	// reference finds an image of that repository whose target has the
+	// digest (moby daemon/containerd/image.go, resolveImage).
+	containerdStore imageStore = "containerd"
+)
+
+var stores = []imageStore{classicStore, containerdStore}
+
+// fakeImage is an image a fakeDaemon holds.
+type fakeImage struct {
+	ID       string
+	Platform ocispec.Platform
+}
+
 // fakeDaemon is the part of the Docker API loadImage uses: version, image
-// inspect and image load. A load really reads the docker-save tarball and
-// records its tag with the config digest as the image ID, as the classic
-// image store does.
+// inspect and image load. A load really reads the archive and records it
+// as its store does. It never pulls: like the presubmit host, it has no
+// registry credentials and no way to the registry.
 type fakeDaemon struct {
-	arch string
+	arch  string
+	store imageStore
 
 	mu        sync.Mutex
-	images    map[string]string // name -> image ID
+	images    map[string]fakeImage // normalized name -> image
 	loads     int
 	loadBytes int64
 	loadedTar map[string]bool // tar entry names of the last load
@@ -55,15 +92,18 @@ func (d *fakeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		d.mu.Lock()
-		id, ok := d.images[ref]
-		d.mu.Unlock()
+		img, ok := d.lookup(ref)
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = fmt.Fprintf(w, `{"message":"No such image: %s"}`, ref)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "RepoTags": []string{ref}})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Id":           img.ID,
+			"Os":           img.Platform.OS,
+			"Architecture": img.Platform.Architecture,
+			"Variant":      img.Platform.Variant,
+		})
 	case path == "/images/load" && r.Method == http.MethodPost:
 		d.load(w, r)
 	default:
@@ -71,15 +111,45 @@ func (d *fakeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// normalized returns ref as both stores key a name: fully qualified, and
+// with the latest tag when it has neither a tag nor a digest.
+func normalized(ref string) (reference.Named, error) {
+	named, err := reference.ParseNormalizedNamed(ref)
+	if err != nil {
+		return nil, err
+	}
+	return reference.TagNameOnly(named), nil
+}
+
+// lookup finds ref the way the daemon's store does.
+func (d *fakeDaemon) lookup(ref string) (fakeImage, bool) {
+	named, err := normalized(ref)
+	if err != nil {
+		return fakeImage{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if digested, ok := named.(reference.Digested); ok {
+		if d.store == classicStore {
+			return fakeImage{}, false
+		}
+		for n, img := range d.images {
+			other, err := reference.ParseNormalizedNamed(n)
+			if err == nil && other.Name() == named.Name() && img.ID == digested.Digest().String() {
+				return img, true
+			}
+		}
+		return fakeImage{}, false
+	}
+	img, ok := d.images[named.String()]
+	return img, ok
+}
+
 func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 	counted := &countingReader{r: r.Body}
 	tr := tar.NewReader(counted)
+	files := map[string][]byte{}
 	entries := map[string]bool{}
-	var manifest []struct {
-		Config   string
-		RepoTags []string
-		Layers   []string
-	}
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -90,12 +160,15 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		entries[hdr.Name] = true
-		if hdr.Name == "manifest.json" {
-			if err := json.NewDecoder(tr).Decode(&manifest); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
 		}
+		b, err := io.ReadAll(tr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		files[hdr.Name] = b
 	}
 	_, _ = io.Copy(io.Discard, counted)
 
@@ -113,24 +186,194 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintln(w, `{"stream":"Loaded image\n"}`)
 		return
 	}
-	for _, m := range manifest {
-		for _, layer := range m.Layers {
-			if !entries[layer] {
-				http.Error(w, "layer "+layer+" missing from the tarball", http.StatusBadRequest)
-				return
-			}
-		}
-		for _, tag := range m.RepoTags {
-			d.images[tag] = m.Config
-			_, _ = fmt.Fprintf(w, `{"stream":"Loaded image: %s\n"}`+"\n", tag)
-		}
+
+	var loaded map[string]fakeImage
+	var err error
+	if _, ok := files[ocispec.ImageLayoutFile]; ok && d.store == containerdStore {
+		loaded, err = importLayout(files)
+	} else {
+		loaded, err = importManifestJSON(files, d.store)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`+"\n", err.Error(), err.Error())
+		return
+	}
+	for n, img := range loaded {
+		d.images[n] = img
+		_, _ = fmt.Fprintf(w, `{"stream":"Loaded image: %s\n"}`+"\n", n)
 	}
 }
 
-// testRegistry pushes a two-platform index (amd64 and arm64) to an
-// in-process registry and returns its by-digest reference and the arm64
-// image.
-func testRegistry(t *testing.T) (name.Digest, ggcrv1.Image) {
+func sha256Digest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// blob returns the archive's file for a digest, checking its content.
+func blob(files map[string][]byte, d string) ([]byte, error) {
+	algo, h, _ := strings.Cut(d, ":")
+	b, ok := files["blobs/"+algo+"/"+h]
+	if !ok {
+		return nil, fmt.Errorf("blob %s missing from the archive", d)
+	}
+	if got := sha256Digest(b); got != d {
+		return nil, fmt.Errorf("blob %s has digest %s", d, got)
+	}
+	return b, nil
+}
+
+func configPlatform(config []byte) (ocispec.Platform, error) {
+	var cfg ggcrv1.ConfigFile
+	if err := json.Unmarshal(config, &cfg); err != nil {
+		return ocispec.Platform{}, err
+	}
+	return ocispec.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}, nil
+}
+
+// importLayout reads an OCI layout as containerd's importer does: every
+// blob as given, and each image index.json names, by its manifest.
+func importLayout(files map[string][]byte) (map[string]fakeImage, error) {
+	var idx ocispec.Index
+	if err := json.Unmarshal(files[ocispec.ImageIndexFile], &idx); err != nil {
+		return nil, fmt.Errorf("index.json: %w", err)
+	}
+	out := map[string]fakeImage{}
+	for _, desc := range idx.Manifests {
+		raw, err := blob(files, desc.Digest.String())
+		if err != nil {
+			return nil, err
+		}
+		var m ocispec.Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, err
+		}
+		config, err := blob(files, m.Config.Digest.String())
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range m.Layers {
+			if _, err := blob(files, l.Digest.String()); err != nil {
+				return nil, err
+			}
+		}
+		p, err := configPlatform(config)
+		if err != nil {
+			return nil, err
+		}
+		if n := desc.Annotations["io.containerd.image.name"]; n != "" {
+			out[n] = fakeImage{ID: desc.Digest.String(), Platform: p}
+		}
+	}
+	return out, nil
+}
+
+// importManifestJSON reads a load's manifest.json. The classic store's ID
+// is the config digest. The containerd importer writes a Docker schema 2
+// manifest of its own for each entry, from the config and the layers
+// (importer.go), and that manifest's digest is the ID.
+func importManifestJSON(files map[string][]byte, store imageStore) (map[string]fakeImage, error) {
+	var manifest []struct {
+		Config   string
+		RepoTags []string
+		Layers   []string
+	}
+	if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
+		return nil, fmt.Errorf("manifest.json: %w", err)
+	}
+	out := map[string]fakeImage{}
+	for _, m := range manifest {
+		config, ok := files[m.Config]
+		if !ok {
+			return nil, fmt.Errorf("config %s missing from the archive", m.Config)
+		}
+		p, err := configPlatform(config)
+		if err != nil {
+			return nil, err
+		}
+		layers := make([]ocispec.Descriptor, 0, len(m.Layers))
+		for _, l := range m.Layers {
+			b, ok := files[l]
+			if !ok {
+				return nil, fmt.Errorf("layer %s missing from the archive", l)
+			}
+			layers = append(layers, ocispec.Descriptor{
+				MediaType: "application/vnd.docker.image.rootfs.diff.tar.gzip",
+				Digest:    digestOf(mustHash(sha256Digest(b))),
+				Size:      int64(len(b)),
+			})
+		}
+		id := sha256Digest(config)
+		if store == containerdStore {
+			rebuilt, err := json.Marshal(struct {
+				SchemaVersion int                  `json:"schemaVersion"`
+				MediaType     string               `json:"mediaType"`
+				Config        ocispec.Descriptor   `json:"config"`
+				Layers        []ocispec.Descriptor `json:"layers"`
+			}{
+				SchemaVersion: 2,
+				MediaType:     "application/vnd.docker.distribution.manifest.v2+json",
+				Config: ocispec.Descriptor{
+					MediaType: "application/vnd.docker.container.image.v1+json",
+					Digest:    digestOf(mustHash(sha256Digest(config))),
+					Size:      int64(len(config)),
+				},
+				Layers: layers,
+			})
+			if err != nil {
+				return nil, err
+			}
+			id = sha256Digest(rebuilt)
+		}
+		for _, tag := range m.RepoTags {
+			named, err := normalized(tag)
+			if err != nil {
+				return nil, err
+			}
+			out[named.String()] = fakeImage{ID: id, Platform: p}
+		}
+	}
+	return out, nil
+}
+
+func mustHash(s string) ggcrv1.Hash {
+	h, err := ggcrv1.NewHash(s)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+// ociImage returns an OCI image, as Chainguard's images are, with two
+// random layers and a config for platform.
+func ociImage(t *testing.T, platform ggcrv1.Platform) ggcrv1.Image {
+	t.Helper()
+	img := mutate.MediaType(empty.Image, types.OCIManifestSchema1)
+	img = mutate.ConfigMediaType(img, types.OCIConfigJSON)
+	for range 2 {
+		l, err := random.Layer(1024, types.OCILayer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if img, err = mutate.AppendLayers(img, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = cfg.DeepCopy()
+	cfg.OS, cfg.Architecture, cfg.Variant = platform.OS, platform.Architecture, platform.Variant
+	if img, err = mutate.ConfigFile(img, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// testRegistry pushes an OCI index with an image for each platform, in
+// order, to an in-process registry. It returns the index's by-digest
+// reference and the images in the same order.
+func testRegistry(t *testing.T, ps ...ggcrv1.Platform) (name.Digest, []ggcrv1.Image) {
 	t.Helper()
 	srv := httptest.NewServer(registry.New())
 	t.Cleanup(srv.Close)
@@ -141,42 +384,43 @@ func testRegistry(t *testing.T) (name.Digest, ggcrv1.Image) {
 		t.Fatal(err)
 	}
 
-	images := map[string]ggcrv1.Image{}
-	idx := mutate.IndexMediaType(empty.Index, "application/vnd.oci.image.index.v1+json")
-	for _, arch := range []string{"amd64", "arm64"} {
-		img, err := random.Image(2048, 3)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := img.ConfigFile()
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg.OS, cfg.Architecture = "linux", arch
-		if img, err = mutate.ConfigFile(img, cfg); err != nil {
-			t.Fatal(err)
-		}
-		images[arch] = img
-		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
-			Add:      img,
-			Platform: &ggcrv1.Platform{OS: "linux", Architecture: arch},
-		})
+	var images []ggcrv1.Image
+	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
+	for _, p := range ps {
+		img := ociImage(t, p)
+		images = append(images, img)
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Platform: &p})
 	}
-	tag := repo.Tag("latest")
-	if err := remote.WriteIndex(tag, idx); err != nil {
+	if err := remote.WriteIndex(repo.Tag("latest"), idx); err != nil {
 		t.Fatal(err)
 	}
 	d, err := idx.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return repo.Digest(d.String()), images["arm64"]
+	return repo.Digest(d.String()), images
+}
+
+var (
+	linuxAMD64 = ggcrv1.Platform{OS: "linux", Architecture: "amd64"}
+	linuxARM64 = ggcrv1.Platform{OS: "linux", Architecture: "arm64"}
+)
+
+// gpuRegistry is the GPU images' shape: an amd64 and an arm64 image. It
+// returns the arm64 one.
+func gpuRegistry(t *testing.T) (name.Digest, ggcrv1.Image) {
+	t.Helper()
+	ref, images := testRegistry(t, linuxAMD64, linuxARM64)
+	return ref, images[1]
 }
 
 func fakeDaemonClient(t *testing.T, d *fakeDaemon) *client.Client {
 	t.Helper()
 	if d.images == nil {
-		d.images = map[string]string{}
+		d.images = map[string]fakeImage{}
+	}
+	if d.store == "" {
+		d.store = classicStore
 	}
 	srv := httptest.NewServer(d)
 	t.Cleanup(srv.Close)
@@ -186,6 +430,22 @@ func fakeDaemonClient(t *testing.T, d *fakeDaemon) *client.Client {
 	}
 	t.Cleanup(func() { _ = cli.Close() })
 	return cli
+}
+
+// wantID returns the ID store gives img once it is loaded.
+func wantID(t *testing.T, store imageStore, img ggcrv1.Image) string {
+	t.Helper()
+	var h ggcrv1.Hash
+	var err error
+	if store == classicStore {
+		h, err = img.ConfigName()
+	} else {
+		h, err = img.Digest()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.String()
 }
 
 func TestLoadedName(t *testing.T) {
@@ -201,13 +461,13 @@ func TestLoadedName(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := loadedName(ref)
+		got := LoadedName(ref)
 		if got.String() != tc.want {
-			t.Errorf("loadedName(%s) = %s, want %s", tc.ref, got, tc.want)
+			t.Errorf("LoadedName(%s) = %s, want %s", tc.ref, got, tc.want)
 		}
 		// Docker limits a tag to 128 characters.
 		if len(got.TagStr()) > 128 {
-			t.Errorf("loadedName(%s) tag is %d characters, over Docker's 128", tc.ref, len(got.TagStr()))
+			t.Errorf("LoadedName(%s) tag is %d characters, over Docker's 128", tc.ref, len(got.TagStr()))
 		}
 	}
 
@@ -225,42 +485,74 @@ func TestLoadedName(t *testing.T) {
 	}
 }
 
-// TestLoadImage loads a by-digest multi-arch image into an arm64 daemon:
-// the arm64 image goes over, under its loaded tag, and a second load sends
-// nothing.
+// TestLoadImage loads a by-digest multi-arch image into an arm64 daemon of
+// each image store: the arm64 image goes over, under its loaded tag, with
+// the ID that store gives it, and a second load sends nothing.
 func TestLoadImage(t *testing.T) {
-	ref, arm64 := testRegistry(t)
-	d := &fakeDaemon{arch: "arm64"}
-	cli := fakeDaemonClient(t, d)
+	for _, store := range stores {
+		t.Run(string(store), func(t *testing.T) {
+			ref, arm64 := gpuRegistry(t)
+			d := &fakeDaemon{arch: "arm64", store: store}
+			cli := fakeDaemonClient(t, d)
 
-	if err := loadImage(t.Context(), cli, ref); err != nil {
-		t.Fatalf("loadImage() = %v", err)
-	}
+			if err := loadImage(t.Context(), cli, ref); err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
 
-	wantConfig, err := arm64.ConfigName()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tag := loadedName(ref).String()
-	if d.loads != 1 {
-		t.Fatalf("loads = %d, want 1", d.loads)
-	}
-	if got := d.images[tag]; got != wantConfig.String() {
-		t.Errorf("daemon has %s as %q, want the arm64 config %s", tag, got, wantConfig)
-	}
-	layers, err := arm64.Layers()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.loadBytes == 0 || len(d.loadedTar) < len(layers)+2 {
-		t.Errorf("load sent %d bytes and %d entries, want the config, manifest and %d layers", d.loadBytes, len(d.loadedTar), len(layers))
-	}
+			if d.loads != 1 {
+				t.Fatalf("loads = %d, want 1", d.loads)
+			}
+			img, ok := d.lookup(LoadedName(ref).String())
+			if want := wantID(t, store, arm64); !ok || img.ID != want {
+				t.Errorf("daemon has %s as %q, want the arm64 image's ID %s", LoadedName(ref), img.ID, want)
+			}
+			layers, err := arm64.Layers()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.loadBytes == 0 || len(d.loadedTar) < len(layers)+2 {
+				t.Errorf("load sent %d bytes and %d entries, want the config, manifest and %d layers", d.loadBytes, len(d.loadedTar), len(layers))
+			}
 
-	if err := loadImage(t.Context(), cli, ref); err != nil {
-		t.Fatalf("second loadImage() = %v", err)
+			if err := loadImage(t.Context(), cli, ref); err != nil {
+				t.Fatalf("second loadImage() = %v", err)
+			}
+			if d.loads != 1 {
+				t.Errorf("loads after a second loadImage = %d, want 1: an image already on the host is not sent again", d.loads)
+			}
+		})
 	}
-	if d.loads != 1 {
-		t.Errorf("loads after a second loadImage = %d, want 1: an image already on the host is not sent again", d.loads)
+}
+
+// TestLoadedImageResolvesForTests makes the lookup a GPU test makes after
+// the driver loads its image into a clean daemon of each store, one that
+// never pulled it. The reference the provider gives the test in IMAGES
+// (LoadedName) resolves, to the daemon's platform. The by-digest reference
+// the image was read by does not, which is why the provider gives the test
+// LoadedName.
+func TestLoadedImageResolvesForTests(t *testing.T) {
+	for _, store := range stores {
+		t.Run(string(store), func(t *testing.T) {
+			ref, _ := gpuRegistry(t)
+			d := &fakeDaemon{arch: "arm64", store: store}
+			cli := fakeDaemonClient(t, d)
+
+			h := &Host{LoadImagesOverSSH: true}
+			if err := h.pullImage(t.Context(), cli, ref); err != nil {
+				t.Fatalf("pullImage() = %v", err)
+			}
+
+			res, err := cli.ImageInspect(t.Context(), LoadedName(ref).String())
+			if err != nil {
+				t.Fatalf("inspecting the IMAGES reference %s: %v", LoadedName(ref), err)
+			}
+			if got := res.Os + "/" + res.Architecture; got != "linux/arm64" {
+				t.Errorf("the IMAGES reference is %s, want linux/arm64", got)
+			}
+			if _, err := cli.ImageInspect(t.Context(), ref.String()); !cerrdefs.IsNotFound(err) {
+				t.Errorf("inspecting the registry reference %s = %v, want not found on a daemon that never pulled it", ref, err)
+			}
+		})
 	}
 }
 
@@ -268,7 +560,7 @@ func TestLoadImage(t *testing.T) {
 // the host: the config digest (classic store) and the manifest digest
 // (containerd store), and nothing else.
 func TestLoadImageAlreadyPresent(t *testing.T) {
-	ref, arm64 := testRegistry(t)
+	ref, arm64 := gpuRegistry(t)
 	config, err := arm64.ConfigName()
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +580,7 @@ func TestLoadImageAlreadyPresent(t *testing.T) {
 		{"another image under the name", "sha256:" + strings.Repeat("b", 64), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &fakeDaemon{arch: "arm64", images: map[string]string{loadedName(ref).String(): tc.id}}
+			d := &fakeDaemon{arch: "arm64", images: map[string]fakeImage{LoadedName(ref).String(): {ID: tc.id}}}
 			cli := fakeDaemonClient(t, d)
 			if err := loadImage(t.Context(), cli, ref); err != nil {
 				t.Fatalf("loadImage() = %v", err)
@@ -300,11 +592,61 @@ func TestLoadImageAlreadyPresent(t *testing.T) {
 	}
 }
 
+// TestLoadImagePlatform checks which image of an index is loaded. The
+// Docker API reports no CPU variant, so the daemon's architecture is taken
+// at its baseline (amd64 v1, arm64 v8), and an image for a higher variant
+// is never chosen, wherever it is in the index.
+func TestLoadImagePlatform(t *testing.T) {
+	amd64v3 := ggcrv1.Platform{OS: "linux", Architecture: "amd64", Variant: "v3"}
+	arm64v9 := ggcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v9"}
+	arm64v8 := ggcrv1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	i386 := ggcrv1.Platform{OS: "linux", Architecture: "386"}
+
+	for _, tc := range []struct {
+		name  string
+		arch  string
+		index []ggcrv1.Platform
+		want  int // the image loaded, or -1 for an error
+	}{
+		{"amd64/v3 listed before amd64", "amd64", []ggcrv1.Platform{amd64v3, linuxAMD64, linuxARM64}, 1},
+		{"only amd64/v3 for amd64", "amd64", []ggcrv1.Platform{amd64v3, linuxARM64}, -1},
+		{"arm64/v9 listed before arm64/v8", "arm64", []ggcrv1.Platform{arm64v9, arm64v8, linuxAMD64}, 1},
+		{"arm64 with no variant is v8", "arm64", []ggcrv1.Platform{arm64v9, linuxARM64}, 1},
+		{"amd64 preferred to 386", "amd64", []ggcrv1.Platform{i386, linuxAMD64}, 1},
+		{"no image for the daemon's architecture", "s390x", []ggcrv1.Platform{linuxAMD64, linuxARM64}, -1},
+		{"32-bit arm daemon", "arm", []ggcrv1.Platform{{OS: "linux", Architecture: "arm", Variant: "v7"}}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref, images := testRegistry(t, tc.index...)
+			d := &fakeDaemon{arch: tc.arch}
+			cli := fakeDaemonClient(t, d)
+
+			err := loadImage(t.Context(), cli, ref)
+			if tc.want < 0 {
+				if err == nil {
+					t.Fatal("loadImage() = nil, want an error")
+				}
+				if d.loads != 0 {
+					t.Errorf("loads = %d, want 0: nothing is sent when no image can be chosen", d.loads)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
+			img, _ := d.lookup(LoadedName(ref).String())
+			if want := wantID(t, classicStore, images[tc.want]); img.ID != want {
+				t.Errorf("loaded the image for %+v, want the one for %+v", img.Platform, tc.index[tc.want])
+			}
+		})
+	}
+}
+
 // TestLoadImageFailures checks that a load fails when the daemon reports an
 // error in the stream, and when it reports success but has no such image
 // afterwards.
 func TestLoadImageFailures(t *testing.T) {
-	ref, _ := testRegistry(t)
+	ref, _ := gpuRegistry(t)
 
 	t.Run("error in the stream", func(t *testing.T) {
 		d := &fakeDaemon{arch: "arm64", failLoad: "unexpected EOF"}
@@ -321,23 +663,62 @@ func TestLoadImageFailures(t *testing.T) {
 			t.Fatalf("loadImage() = %v, want an error that the image is not there", err)
 		}
 	})
+}
 
-	t.Run("no image for the daemon's platform", func(t *testing.T) {
-		d := &fakeDaemon{arch: "s390x"}
-		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref)
-		if err == nil {
-			t.Fatal("loadImage() = nil, want an error for a platform the index lacks")
+// TestWriteArchive checks that the archive's two halves name the same
+// image: manifest.json, which the classic store reads, and the OCI layout,
+// which the containerd store reads, with the registry's manifest as is.
+func TestWriteArchive(t *testing.T) {
+	_, arm64 := gpuRegistry(t)
+	tag, err := name.NewTag("index.docker.io/library/gpu-image:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := writeArchive(&buf, tag, arm64); err != nil {
+		t.Fatalf("writeArchive() = %v", err)
+	}
+	files := map[string][]byte{}
+	tr := tar.NewReader(&buf)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
 		}
-		if d.loads != 0 {
-			t.Errorf("loads = %d, want 0", d.loads)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		b, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			files[hdr.Name] = b
+		}
+	}
+
+	// Docker's stores name an image fully qualified, under docker.io.
+	const want = "docker.io/library/gpu-image:v1"
+	classic, err := importManifestJSON(files, classicStore)
+	if err != nil {
+		t.Fatalf("reading manifest.json: %v", err)
+	}
+	if img, ok := classic[want]; !ok || img.ID != wantID(t, classicStore, arm64) {
+		t.Errorf("manifest.json gives %v, want %s with the config digest", classic, want)
+	}
+	layout, err := importLayout(files)
+	if err != nil {
+		t.Fatalf("reading the layout: %v", err)
+	}
+	if img, ok := layout[want]; !ok || img.ID != wantID(t, containerdStore, arm64) {
+		t.Errorf("index.json gives %v, want %s with the manifest digest", layout, want)
+	}
 }
 
 // TestStreamLoadCountsBytes checks that the bytes streamLoad reports are
 // the bytes the daemon read.
 func TestStreamLoadCountsBytes(t *testing.T) {
-	_, arm64 := testRegistry(t)
+	_, arm64 := gpuRegistry(t)
 	d := &fakeDaemon{arch: "arm64"}
 	cli := fakeDaemonClient(t, d)
 
@@ -357,7 +738,7 @@ func TestStreamLoadCountsBytes(t *testing.T) {
 // TestPullImageLoads checks that pullImage loads over the tunnel when
 // LoadImagesOverSSH is set, rather than asking the daemon to pull.
 func TestPullImageLoads(t *testing.T) {
-	ref, _ := testRegistry(t)
+	ref, _ := gpuRegistry(t)
 	d := &fakeDaemon{arch: "arm64"}
 	cli := fakeDaemonClient(t, d)
 
@@ -368,7 +749,95 @@ func TestPullImageLoads(t *testing.T) {
 	if d.loads != 1 {
 		t.Errorf("loads = %d, want 1", d.loads)
 	}
-	if _, ok := d.images[loadedName(ref).String()]; !ok {
-		t.Errorf("daemon has no image named %s after pullImage", loadedName(ref))
+	if _, ok := d.lookup(LoadedName(ref).String()); !ok {
+		t.Errorf("daemon has no image named %s after pullImage", LoadedName(ref))
+	}
+}
+
+// TestLoadImageDocker loads an image into a real Docker daemon, with
+// whichever image store it runs, and makes the lookups a GPU test makes
+// through the Docker socket: an inspect and a container create from the
+// IMAGES reference. The daemon never reaches the registry, which is in
+// this process. Skips when no daemon is reachable.
+func TestLoadImageDocker(t *testing.T) {
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		t.Skipf("no docker client: %v", err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
+		t.Skipf("docker daemon not reachable: %v", err)
+	}
+	platform, err := daemonPlatform(ctx, cli)
+	if err != nil {
+		t.Skipf("daemon platform: %v", err)
+	}
+	info, err := cli.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("daemon %s, storage driver %s, driver status %v", platforms.FormatAll(platform), info.Info.Driver, info.Info.DriverStatus)
+
+	// A higher variant first, then the daemon's baseline, then another
+	// architecture.
+	own := ggcrv1.Platform{OS: platform.OS, Architecture: platform.Architecture}
+	higher := own
+	higher.Variant = "v9"
+	if own.Architecture == "amd64" {
+		higher.Variant = "v4"
+	}
+	other := linuxARM64
+	if own.Architecture == "arm64" {
+		other = linuxAMD64
+	}
+	ref, images := testRegistry(t, higher, own, other)
+	tag := LoadedName(ref)
+	t.Cleanup(func() {
+		_, _ = cli.ImageRemove(context.WithoutCancel(ctx), tag.String(), client.ImageRemoveOptions{Force: true})
+	})
+
+	if err := loadImage(ctx, cli, ref); err != nil {
+		t.Fatalf("loadImage() = %v", err)
+	}
+
+	// The driver's own check, which a second load makes first: true skips
+	// the load.
+	config, err := images[1].ConfigName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := images[1].Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	present, err := hasImage(ctx, cli, tag, config, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !present {
+		t.Errorf("after the load, the daemon has %s with an ID other than %s or %s: a second load would send it again", tag, config, manifest)
+	}
+
+	// The GPU canary inspects, then runs, the IMAGES reference.
+	res, err := cli.ImageInspect(ctx, tag.String())
+	if err != nil {
+		t.Fatalf("inspecting the IMAGES reference %s: %v", tag, err)
+	}
+	if res.Architecture != own.Architecture || res.Variant != "" {
+		t.Errorf("the IMAGES reference is %s/%s/%s, want the baseline %s image", res.Os, res.Architecture, res.Variant, own.Architecture)
+	}
+	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{Image: tag.String(), Cmd: []string{"true"}},
+	})
+	if err != nil {
+		t.Fatalf("creating a container from the IMAGES reference %s: %v", tag, err)
+	}
+	_, _ = cli.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
+
+	if _, err := cli.ImageInspect(ctx, ref.String()); !cerrdefs.IsNotFound(err) {
+		t.Errorf("inspecting the registry reference %s = %v, want not found on a daemon that never pulled it", ref, err)
 	}
 }
