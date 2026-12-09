@@ -99,6 +99,9 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 	if err != nil {
 		return err
 	}
+	if err := checkConfig(img); err != nil {
+		return fmt.Errorf("%s can't be loaded over ssh: %w", ref, err)
+	}
 	if err := checkDigests(img); err != nil {
 		return fmt.Errorf("%s can't be loaded over ssh: %w", ref, err)
 	}
@@ -320,6 +323,41 @@ func isRunnable(img ggcrv1.Image) error {
 	default:
 		return fmt.Errorf("%w: its config's media type is %q, not an image config", errNotRunnable, mt)
 	}
+}
+
+// checkConfig returns nil if img's config is one JSON document, with
+// nothing after it, that lists one diff ID for each layer img's manifest
+// names, and otherwise an error saying which it is not. Both image stores
+// refuse an archive that fails either, but only once the daemon has read
+// it, and loadImage's caller can send it again under the host lock:
+//   - The classic store parses the config whole (image.NewFromJSON, with
+//     json.Unmarshal) and refuses a manifest.json entry whose layer count
+//     differs from the config's diff IDs (moby image/tarexport/load.go).
+//   - The containerd store parses the config whole (json.Unmarshal) and
+//     refuses an image whose layer and diff ID counts differ (containerd
+//     core/unpack/unpacker.go).
+//
+// go-containerregistry's ConfigFile decodes only the config's first JSON
+// value, so a config followed by another value passes configMatches and
+// checkDigests; this reads the raw config instead. A layerless image, with
+// no diff IDs, is loadable.
+func checkConfig(img ggcrv1.Image) error {
+	raw, err := img.RawConfigFile()
+	if err != nil {
+		return fmt.Errorf("reading the image config: %w", err)
+	}
+	var cfg ggcrv1.ConfigFile
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return fmt.Errorf("its config is not a single JSON document, which Docker's image load requires: %w", err)
+	}
+	m, err := img.Manifest()
+	if err != nil {
+		return fmt.Errorf("reading the image manifest: %w", err)
+	}
+	if layers, diffIDs := len(m.Layers), len(cfg.RootFS.DiffIDs); layers != diffIDs {
+		return fmt.Errorf("its manifest names %d layers but its config lists %d diff IDs, and Docker's image load requires one diff ID for each layer", layers, diffIDs)
+	}
+	return nil
 }
 
 // checkDigests returns nil if every blob img's manifest names, its config

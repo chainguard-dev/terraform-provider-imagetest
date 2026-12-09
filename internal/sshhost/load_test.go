@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -316,10 +317,17 @@ func checkLayout(files map[string][]byte) error {
 	return nil
 }
 
-func configPlatform(config []byte) (ocispec.Platform, error) {
+// configPlatform parses an image config whole, as both stores do, and
+// returns its platform. Like both stores (moby image/tarexport/load.go,
+// containerd core/unpack/unpacker.go), it refuses a config whose diff IDs
+// are not one for each of the image's layers.
+func configPlatform(config []byte, layers int) (ocispec.Platform, error) {
 	var cfg ggcrv1.ConfigFile
 	if err := json.Unmarshal(config, &cfg); err != nil {
 		return ocispec.Platform{}, err
+	}
+	if n := len(cfg.RootFS.DiffIDs); n != layers {
+		return ocispec.Platform{}, fmt.Errorf("number of layers and diffIDs don't match: %d != %d", layers, n)
 	}
 	return ocispec.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}, nil
 }
@@ -367,7 +375,7 @@ func importLayout(files map[string][]byte) (map[string]fakeImage, error) {
 				return nil, err
 			}
 		}
-		p, err := configPlatform(config)
+		p, err := configPlatform(config, len(m.Layers))
 		if err != nil {
 			return nil, err
 		}
@@ -397,7 +405,7 @@ func importManifestJSON(files map[string][]byte, store imageStore) (map[string]f
 		if !ok {
 			return nil, fmt.Errorf("config %s missing from the archive", m.Config)
 		}
-		p, err := configPlatform(config)
+		p, err := configPlatform(config, len(m.Layers))
 		if err != nil {
 			return nil, err
 		}
@@ -1176,6 +1184,75 @@ func TestLoadImageArtifact(t *testing.T) {
 			t.Errorf("load requests = %d, want 0", d.loadRequests)
 		}
 	})
+}
+
+// TestLoadImageConfigPreflight loads images whose config both stores
+// refuse once they have read the archive: one whose diff IDs are not one
+// for each manifest layer, and one whose config is followed by a second
+// JSON value, which go-containerregistry's ConfigFile ignores. Each is
+// refused before a load request is sent (see checkConfig). A layerless
+// image, with no diff IDs, and an image with a diff ID per layer load.
+func TestLoadImageConfigPreflight(t *testing.T) {
+	// Each case pushes a linux/amd64 image with its first layers layers,
+	// the diff IDs diffIDs picks from theirs, and suffix after its config.
+	all := func(h []ggcrv1.Hash) []ggcrv1.Hash { return h }
+	for _, tc := range []struct {
+		name    string
+		layers  int
+		diffIDs func([]ggcrv1.Hash) []ggcrv1.Hash
+		suffix  string
+		wantErr string // empty for a load
+	}{
+		{"one diff ID per layer", 2, all, "", ""},
+		{"layerless image", 0, all, "", ""},
+		{"no diff IDs for one layer", 1, func([]ggcrv1.Hash) []ggcrv1.Hash { return []ggcrv1.Hash{} }, "", "names 1 layers but its config lists 0 diff IDs"},
+		{"a diff ID short", 2, func(h []ggcrv1.Hash) []ggcrv1.Hash { return h[:1] }, "", "names 2 layers but its config lists 1 diff IDs"},
+		{"a diff ID over", 1, func(h []ggcrv1.Hash) []ggcrv1.Hash { return append(h, h[0]) }, "", "names 1 layers but its config lists 2 diff IDs"},
+		{"second JSON value after the config", 2, all, "\n{}", "not a single JSON document"},
+	} {
+		for _, store := range stores {
+			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
+				repo := testRepo(t)
+				rawConfig, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+				var cfg ggcrv1.ConfigFile
+				if err := json.Unmarshal(rawConfig.b, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				layers = layers[:tc.layers]
+				cfg.RootFS.DiffIDs = tc.diffIDs(slices.Clip(cfg.RootFS.DiffIDs[:tc.layers]))
+				b, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				config := newRawBlob(t, "sha256", types.OCIConfigJSON, append(b, tc.suffix...))
+				desc := pushRawImage(t, repo, config, layers...)
+				ref := repo.Digest(desc.Digest.String())
+				d := &fakeDaemon{arch: "amd64", store: store}
+				cli := fakeDaemonClient(t, d)
+
+				err = loadImage(t.Context(), cli, ref)
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("loadImage() = %v", err)
+					}
+					want := sha256Digest(config.b)
+					if store == containerdStore {
+						want = desc.Digest.String()
+					}
+					if got, _ := d.lookup(LoadedName(ref).String()); got.ID != want {
+						t.Errorf("daemon has %s as %q, want %s", LoadedName(ref), got.ID, want)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "can't be loaded over ssh") {
+					t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+				}
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0: no load starts for an image both stores refuse", d.loadRequests)
+				}
+			})
+		}
+	}
 }
 
 // TestWriteArchive checks that the archive's two halves name the same
