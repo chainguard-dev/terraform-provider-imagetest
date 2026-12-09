@@ -35,6 +35,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -71,8 +72,13 @@ type fakeDaemon struct {
 	arch  string
 	store imageStore
 
-	mu        sync.Mutex
-	images    map[string]fakeImage // normalized name -> image
+	mu     sync.Mutex
+	images map[string]fakeImage // normalized name -> image
+	// loadRequests counts the load requests the daemon received, counted
+	// as each arrives, whether or not its archive is then read whole.
+	// A test that nothing is sent checks this, not loads.
+	loadRequests int
+	// loads counts the loads whose archive was read to its end.
 	loads     int
 	loadBytes int64
 	loadedTar map[string]bool // tar entry names of the last load
@@ -161,6 +167,9 @@ func (d *fakeDaemon) lookup(ref string) (fakeImage, bool) {
 }
 
 func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	d.loadRequests++
+	d.mu.Unlock()
 	if d.dropConnOn != nil {
 		body := &countingReader{r: r.Body}
 		go func() { _, _ = io.Copy(io.Discard, body) }()
@@ -259,17 +268,52 @@ func sha256Digest(b []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// blob returns the archive's file for a digest, checking its content.
-func blob(files map[string][]byte, d string) ([]byte, error) {
-	algo, h, _ := strings.Cut(d, ":")
-	b, ok := files["blobs/"+algo+"/"+h]
-	if !ok {
-		return nil, fmt.Errorf("blob %s missing from the archive", d)
+// checkLayout checks that an archive is a consistent OCI layout: each
+// file under blobs/<algorithm>/<hex> has that digest, and every blob
+// index.json and its manifests name is there, under its own digest.
+func checkLayout(files map[string][]byte) error {
+	for n, b := range files {
+		rest, ok := strings.CutPrefix(n, "blobs/")
+		if !ok {
+			continue
+		}
+		algo, h, _ := strings.Cut(rest, "/")
+		hasher, err := ggcrv1.Hasher(algo)
+		if err != nil {
+			return fmt.Errorf("%s: %w", n, err)
+		}
+		hasher.Write(b)
+		if got := hex.EncodeToString(hasher.Sum(nil)); got != h {
+			return fmt.Errorf("%s has digest %s:%s", n, algo, got)
+		}
 	}
-	if got := sha256Digest(b); got != d {
-		return nil, fmt.Errorf("blob %s has digest %s", d, got)
+	blob := func(d digest.Digest) ([]byte, error) {
+		b, ok := files["blobs/"+d.Algorithm().String()+"/"+d.Encoded()]
+		if !ok {
+			return nil, fmt.Errorf("blob %s missing from the archive", d)
+		}
+		return b, nil
 	}
-	return b, nil
+	var idx ocispec.Index
+	if err := json.Unmarshal(files[ocispec.ImageIndexFile], &idx); err != nil {
+		return fmt.Errorf("index.json: %w", err)
+	}
+	for _, desc := range idx.Manifests {
+		raw, err := blob(desc.Digest)
+		if err != nil {
+			return err
+		}
+		var m ocispec.Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return err
+		}
+		for _, d := range append([]ocispec.Descriptor{m.Config}, m.Layers...) {
+			if _, err := blob(d.Digest); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func configPlatform(config []byte) (ocispec.Platform, error) {
@@ -280,16 +324,33 @@ func configPlatform(config []byte) (ocispec.Platform, error) {
 	return ocispec.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}, nil
 }
 
-// importLayout reads an OCI layout as containerd's importer does: every
-// blob as given, and each image index.json names, by its manifest.
+// importLayout reads an OCI layout as containerd's importer does
+// (ImportIndex, onUntarBlob): it stores every file but oci-layout and
+// manifest.json under the SHA-256 of its content, whatever its path, and
+// resolves each image index.json names, by its manifest, config and
+// layers, from that store. A blob the manifest names by another digest is
+// not found, wherever the archive puts it.
 func importLayout(files map[string][]byte) (map[string]fakeImage, error) {
+	content := map[string][]byte{}
+	for n, b := range files {
+		if n != ocispec.ImageLayoutFile && n != "manifest.json" {
+			content[sha256Digest(b)] = b
+		}
+	}
+	get := func(d string) ([]byte, error) {
+		b, ok := content[d]
+		if !ok {
+			return nil, fmt.Errorf("content %s: not found", d)
+		}
+		return b, nil
+	}
 	var idx ocispec.Index
 	if err := json.Unmarshal(files[ocispec.ImageIndexFile], &idx); err != nil {
 		return nil, fmt.Errorf("index.json: %w", err)
 	}
 	out := map[string]fakeImage{}
 	for _, desc := range idx.Manifests {
-		raw, err := blob(files, desc.Digest.String())
+		raw, err := get(desc.Digest.String())
 		if err != nil {
 			return nil, err
 		}
@@ -297,12 +358,12 @@ func importLayout(files map[string][]byte) (map[string]fakeImage, error) {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return nil, err
 		}
-		config, err := blob(files, m.Config.Digest.String())
+		config, err := get(m.Config.Digest.String())
 		if err != nil {
 			return nil, err
 		}
 		for _, l := range m.Layers {
-			if _, err := blob(files, l.Digest.String()); err != nil {
+			if _, err := get(l.Digest.String()); err != nil {
 				return nil, err
 			}
 		}
@@ -622,8 +683,8 @@ func TestLoadImage(t *testing.T) {
 			if err := loadImage(t.Context(), cli, ref); err != nil {
 				t.Fatalf("second loadImage() = %v", err)
 			}
-			if d.loads != 1 {
-				t.Errorf("loads after a second loadImage = %d, want 1: an image already on the host is not sent again", d.loads)
+			if d.loadRequests != 1 {
+				t.Errorf("load requests after a second loadImage = %d, want 1: an image already on the host is not sent again", d.loadRequests)
 			}
 		})
 	}
@@ -690,8 +751,8 @@ func TestLoadImageAlreadyPresent(t *testing.T) {
 			if err := loadImage(t.Context(), cli, ref); err != nil {
 				t.Fatalf("loadImage() = %v", err)
 			}
-			if d.loads != tc.wantLoads {
-				t.Errorf("loads = %d, want %d", d.loads, tc.wantLoads)
+			if d.loadRequests != tc.wantLoads {
+				t.Errorf("load requests = %d, want %d", d.loadRequests, tc.wantLoads)
 			}
 		})
 	}
@@ -747,8 +808,8 @@ func TestLoadImagePlatform(t *testing.T) {
 				if err == nil {
 					t.Fatal("loadImage() = nil, want an error")
 				}
-				if d.loads != 0 {
-					t.Errorf("loads = %d, want 0: nothing is sent when no image can be chosen", d.loads)
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0: no load starts when no image can be chosen", d.loadRequests)
 				}
 				return
 			}
@@ -790,8 +851,8 @@ func TestLoadImageSingleManifest(t *testing.T) {
 				if err == nil {
 					t.Fatal("loadImage() = nil, want an error")
 				}
-				if d.loads != 0 {
-					t.Errorf("loads = %d, want 0: nothing is sent for an image that can't run", d.loads)
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0: no load starts for an image that can't run", d.loadRequests)
 				}
 				return
 			}
@@ -829,17 +890,12 @@ func TestLoadImageFailures(t *testing.T) {
 	})
 }
 
-// TestWriteArchive checks that the archive's two halves name the same
-// image: manifest.json, which the classic store reads, and the OCI layout,
-// which the containerd store reads, with the registry's manifest as is.
-func TestWriteArchive(t *testing.T) {
-	_, arm64 := gpuRegistry(t)
-	tag, err := name.NewTag("index.docker.io/library/gpu-image:v1")
-	if err != nil {
-		t.Fatal(err)
-	}
+// archiveFiles returns the regular files of the archive writeArchive
+// writes for img, by name.
+func archiveFiles(t *testing.T, tag name.Tag, img ggcrv1.Image) map[string][]byte {
+	t.Helper()
 	var buf bytes.Buffer
-	if err := writeArchive(&buf, tag, arm64); err != nil {
+	if err := writeArchive(&buf, tag, img); err != nil {
 		t.Fatalf("writeArchive() = %v", err)
 	}
 	files := map[string][]byte{}
@@ -859,6 +915,282 @@ func TestWriteArchive(t *testing.T) {
 		if hdr.Typeflag == tar.TypeReg {
 			files[hdr.Name] = b
 		}
+	}
+	return files
+}
+
+// rawBlob is a blob pushed as is, named by a digest of any algorithm. It
+// is a v1.Layer so that remote.WriteLayer pushes it under that digest.
+type rawBlob struct {
+	b  []byte
+	h  ggcrv1.Hash
+	mt types.MediaType
+}
+
+func newRawBlob(t *testing.T, algo string, mt types.MediaType, b []byte) rawBlob {
+	t.Helper()
+	hasher, err := ggcrv1.Hasher(algo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasher.Write(b)
+	return rawBlob{b: b, h: ggcrv1.Hash{Algorithm: algo, Hex: hex.EncodeToString(hasher.Sum(nil))}, mt: mt}
+}
+
+func (r rawBlob) Digest() (ggcrv1.Hash, error)         { return r.h, nil }
+func (r rawBlob) DiffID() (ggcrv1.Hash, error)         { return r.h, nil }
+func (r rawBlob) Compressed() (io.ReadCloser, error)   { return io.NopCloser(bytes.NewReader(r.b)), nil }
+func (r rawBlob) Uncompressed() (io.ReadCloser, error) { return r.Compressed() }
+func (r rawBlob) Size() (int64, error)                 { return int64(len(r.b)), nil }
+func (r rawBlob) MediaType() (types.MediaType, error)  { return r.mt, nil }
+
+func (r rawBlob) descriptor() ocispec.Descriptor {
+	return ocispec.Descriptor{MediaType: string(r.mt), Digest: digestOf(r.h), Size: int64(len(r.b))}
+}
+
+// rawManifest is a manifest or an index pushed byte for byte.
+type rawManifest struct {
+	b  []byte
+	mt types.MediaType
+}
+
+func (m rawManifest) RawManifest() ([]byte, error)        { return m.b, nil }
+func (m rawManifest) MediaType() (types.MediaType, error) { return m.mt, nil }
+
+// pushRaw pushes v, marshalled, to repo as a manifest of media type mt,
+// by its SHA-256 digest, and returns its descriptor.
+func pushRaw(t *testing.T, repo name.Repository, mt types.MediaType, v any) ocispec.Descriptor {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sha256Digest(b)
+	if err := remote.Put(repo.Digest(d), rawManifest{b: b, mt: mt}); err != nil {
+		t.Fatal(err)
+	}
+	return ocispec.Descriptor{MediaType: string(mt), Digest: digest.Digest(d), Size: int64(len(b))}
+}
+
+// pushRawImage pushes config and layers as given, and an OCI image
+// manifest naming them by their digests, to repo. It returns the
+// manifest's descriptor.
+func pushRawImage(t *testing.T, repo name.Repository, config rawBlob, layers ...rawBlob) ocispec.Descriptor {
+	t.Helper()
+	m := ocispec.Manifest{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageManifest, Config: config.descriptor()}
+	for _, b := range append([]rawBlob{config}, layers...) {
+		if err := remote.WriteLayer(repo, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, l := range layers {
+		m.Layers = append(m.Layers, l.descriptor())
+	}
+	return pushRaw(t, repo, types.OCIManifestSchema1, m)
+}
+
+// pushRawIndex pushes an OCI index of manifests, in order, to repo, and
+// returns its by-digest reference.
+func pushRawIndex(t *testing.T, repo name.Repository, manifests ...ocispec.Descriptor) name.Digest {
+	t.Helper()
+	idx := ocispec.Index{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex, Manifests: manifests}
+	return repo.Digest(pushRaw(t, repo, types.OCIImageIndex, idx).Digest.String())
+}
+
+// imageBlobs returns the config and the compressed layers of an image for
+// platform as raw blobs: the config named by a configAlgo digest, the
+// layers by layerAlgo digests. With diffIDAlgo other than sha256, the
+// config lists the layers' diff IDs by that algorithm.
+func imageBlobs(t *testing.T, platform ggcrv1.Platform, configAlgo, layerAlgo, diffIDAlgo string) (rawBlob, []rawBlob) {
+	t.Helper()
+	img := ociImage(t, platform)
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = cfg.DeepCopy()
+	ls, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var layers []rawBlob
+	for i, l := range ls {
+		read := func(rc io.ReadCloser, err error) []byte {
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Close()
+			b, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}
+		layers = append(layers, newRawBlob(t, layerAlgo, types.OCILayer, read(l.Compressed())))
+		if diffIDAlgo != "sha256" {
+			cfg.RootFS.DiffIDs[i] = newRawBlob(t, diffIDAlgo, "", read(l.Uncompressed())).h
+		}
+	}
+	rawConfig, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newRawBlob(t, configAlgo, types.OCIConfigJSON, rawConfig), layers
+}
+
+// TestLoadImageDigestAlgorithms loads images whose manifests name their
+// config or layers, or whose config names its diff IDs, by SHA-512
+// digests, into a daemon of each store. Docker's image load resolves an
+// archive's blobs only by SHA-256 (see checkDigests), so each is refused
+// with an error naming the digest, and no load starts. The archive's
+// layout can't fix that: one that names a SHA-512 config consistently,
+// under blobs/sha512, still can't be imported by the containerd store.
+func TestLoadImageDigestAlgorithms(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		configAlgo, layerAlgo, diffAlgo string
+		wantErr                         string // empty for a load
+	}{
+		{"sha256 throughout", "sha256", "sha256", "sha256", ""},
+		{"sha512 config", "sha512", "sha256", "sha256", "its config sha512:"},
+		{"sha512 layers", "sha256", "sha512", "sha256", "layer 0 sha512:"},
+		{"sha512 diff IDs", "sha256", "sha256", "sha512", "layer 0's diff ID sha512:"},
+	} {
+		for _, store := range stores {
+			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
+				repo := testRepo(t)
+				config, layers := imageBlobs(t, linuxAMD64, tc.configAlgo, tc.layerAlgo, tc.diffAlgo)
+				desc := pushRawImage(t, repo, config, layers...)
+				ref := repo.Digest(desc.Digest.String())
+				d := &fakeDaemon{arch: "amd64", store: store}
+				cli := fakeDaemonClient(t, d)
+
+				err := loadImage(t.Context(), cli, ref)
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("loadImage() = %v", err)
+					}
+					want := sha256Digest(config.b)
+					if store == containerdStore {
+						want = desc.Digest.String()
+					}
+					if got, _ := d.lookup(LoadedName(ref).String()); got.ID != want {
+						t.Errorf("daemon has %s as %q, want %s", LoadedName(ref), got.ID, want)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "can't be loaded over ssh") {
+					t.Fatalf("loadImage() = %v, want an error naming %s", err, tc.wantErr)
+				}
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0: no load starts for an image Docker's load can't resolve", d.loadRequests)
+				}
+
+				if tc.configAlgo != "sha256" && store == containerdStore {
+					img, err := remote.Image(ref)
+					if err != nil {
+						t.Fatal(err)
+					}
+					files := archiveFiles(t, LoadedName(ref), img)
+					if err := checkLayout(files); err != nil {
+						t.Fatalf("the archive is not a consistent OCI layout: %v", err)
+					}
+					if _, err := importLayout(files); err == nil || !strings.Contains(err.Error(), config.h.String()) {
+						t.Errorf("importing the consistent layout = %v, want the SHA-512 config not found", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestLoadImageArtifact checks an index that lists an artifact, an image
+// manifest whose config is not an image config, here binary, beside its
+// image, both with no platform. The artifact is skipped without parsing
+// its config, wherever it is; an image config that fails to parse still
+// fails the load; and an artifact referenced by itself is refused.
+func TestLoadImageArtifact(t *testing.T) {
+	binary := []byte{0x00, 0xff, 0xfe, 0x7b, 0x01}
+	artifact := func(t *testing.T, repo name.Repository) ocispec.Descriptor {
+		config := newRawBlob(t, "sha256", "application/vnd.example.artifact.config.v1+binary", binary)
+		layer := newRawBlob(t, "sha256", "application/vnd.example.artifact.v1", []byte("attestation"))
+		return pushRawImage(t, repo, config, layer)
+	}
+	badImage := func(t *testing.T, repo name.Repository) ocispec.Descriptor {
+		_, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+		return pushRawImage(t, repo, newRawBlob(t, "sha256", types.OCIConfigJSON, binary), layers...)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		before  func(*testing.T, name.Repository) ocispec.Descriptor // listed before the image
+		alone   bool                                                 // the reference is the entry itself
+		wantErr string                                               // empty for the image to load
+	}{
+		{"artifact before the image", artifact, false, ""},
+		{"image config that does not parse", badImage, false, "reading the image config"},
+		{"artifact by itself", artifact, true, "not a runnable image"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := testRepo(t)
+			first := tc.before(t, repo)
+			config, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+			image := pushRawImage(t, repo, config, layers...)
+			var ref name.Digest
+			if tc.alone {
+				ref = repo.Digest(first.Digest.String())
+			} else {
+				ref = pushRawIndex(t, repo, first, image)
+			}
+			d := &fakeDaemon{arch: "amd64"}
+			cli := fakeDaemonClient(t, d)
+
+			err := loadImage(t.Context(), cli, ref)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+				}
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0", d.loadRequests)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
+			if got, want := d.images[LoadedName(ref).String()].ID, sha256Digest(config.b); got != want {
+				t.Errorf("loaded %q, want the image, %s", got, want)
+			}
+		})
+	}
+
+	t.Run("artifact only", func(t *testing.T) {
+		repo := testRepo(t)
+		ref := pushRawIndex(t, repo, artifact(t, repo))
+		d := &fakeDaemon{arch: "amd64"}
+		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref)
+		if err == nil || !strings.Contains(err.Error(), "not a runnable image") {
+			t.Fatalf("loadImage() = %v, want no image, with the artifact skipped as not runnable", err)
+		}
+		if d.loadRequests != 0 {
+			t.Errorf("load requests = %d, want 0", d.loadRequests)
+		}
+	})
+}
+
+// TestWriteArchive checks that the archive's two halves name the same
+// image: manifest.json, which the classic store reads, and the OCI layout,
+// which the containerd store reads, with the registry's manifest as is.
+func TestWriteArchive(t *testing.T) {
+	_, arm64 := gpuRegistry(t)
+	tag, err := name.NewTag("index.docker.io/library/gpu-image:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := archiveFiles(t, tag, arm64)
+
+	if err := checkLayout(files); err != nil {
+		t.Errorf("the archive is not a consistent OCI layout: %v", err)
 	}
 
 	// Docker's stores name an image fully qualified, under docker.io.
