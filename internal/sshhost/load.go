@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
@@ -98,6 +99,11 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 	if err != nil {
 		return err
 	}
+	if err := checkDigests(img); err != nil {
+		return fmt.Errorf("%s can't be loaded over ssh: %w", ref, err)
+	}
+	// The classic store's ID for the image: the SHA-256 of its config,
+	// which checkDigests has made the config's digest in the manifest too.
 	configDigest, err := img.ConfigName()
 	if err != nil {
 		return fmt.Errorf("reading %s config digest: %w", ref, err)
@@ -179,7 +185,8 @@ func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, 
 // with remote.WithPlatform: that takes the first child whose OS and
 // architecture match, whatever its variant. A single image is checked the
 // same way, by its config (see configMatches), so an image for another
-// platform fails here, before anything is sent.
+// platform, or an artifact that is not an image (see isRunnable), fails
+// here, before anything is sent.
 func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform) (ggcrv1.Image, error) {
 	desc, err := remote.Get(ref,
 		remote.WithContext(ctx),
@@ -192,6 +199,9 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 		img, err := desc.Image()
 		if err != nil {
 			return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+		}
+		if err := isRunnable(img); err != nil {
+			return nil, fmt.Errorf("%s can't be run: %w", ref, err)
 		}
 		if err := configMatches(img, platform); err != nil {
 			return nil, fmt.Errorf("%s can't run on the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
@@ -212,12 +222,19 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 // errNoMatch is returned when an index has no image for the platform.
 var errNoMatch = errors.New("no image for the platform")
 
+// errNotRunnable is returned for a manifest whose config is not an image
+// config: an artifact, such as an attestation or an SBOM, that an index
+// may list beside its images, with or without a platform.
+var errNotRunnable = errors.New("not a runnable image")
+
 // imageFromIndex returns the image idx has for platform, as Docker's pull
 // (distribution.pullManifestList) finds it: the first of the candidates
 // selectManifest gives whose config is for the platform too (see
-// configMatches), skipping a nested index without a match and any
-// manifest type that is not an image or an index. A child the index lists
-// with no platform is chosen only by its config.
+// configMatches), skipping a nested index without a match, any manifest
+// type that is not an image or an index, and any image manifest whose
+// config is not an image config (see isRunnable), without parsing that
+// config. A child the index lists with no platform is chosen only by its
+// config.
 func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Image, error) {
 	m, err := idx.IndexManifest()
 	if err != nil {
@@ -229,6 +246,12 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Im
 		case desc.MediaType.IsImage():
 			img, err := idx.Image(desc.Digest)
 			if err != nil {
+				return nil, err
+			}
+			if err := isRunnable(img); errors.Is(err, errNotRunnable) {
+				skipped = append(skipped, fmt.Sprintf("%s (%v)", desc.Digest, err))
+				continue
+			} else if err != nil {
 				return nil, err
 			}
 			if err := configMatches(img, platform); errors.Is(err, errNoMatch) {
@@ -279,6 +302,76 @@ func selectManifest(manifests []ggcrv1.Descriptor, platform ocispec.Platform) []
 		}
 	}
 	return append(matches, unknown...)
+}
+
+// isRunnable returns nil if img's manifest names an image config, which
+// carries the platform and the rootfs a container runs from, and an error
+// wrapping errNotRunnable if it names any other config, as an artifact
+// manifest does: that config, which may be binary or empty, is not read.
+// An error reading the manifest is returned as it is.
+func isRunnable(img ggcrv1.Image) error {
+	m, err := img.Manifest()
+	if err != nil {
+		return fmt.Errorf("reading the image manifest: %w", err)
+	}
+	switch mt := m.Config.MediaType; mt {
+	case types.OCIConfigJSON, types.DockerConfigJSON:
+		return nil
+	default:
+		return fmt.Errorf("%w: its config's media type is %q, not an image config", errNotRunnable, mt)
+	}
+}
+
+// checkDigests returns nil if every blob img's manifest names, its config
+// and its layers, is named by a SHA-256 digest, as is every layer diff ID
+// its config lists, and otherwise an error naming the first that is not.
+// Docker's image load can't resolve any other digest, whatever the
+// archive's layout says:
+//   - The containerd store's importer (containerd v2
+//     core/images/archive/importer.go, onUntarBlob) stores each file of the
+//     archive under the SHA-256 of its content and ignores its path, so a
+//     manifest that names its config or a layer by a SHA-512 digest points
+//     at content the store does not have.
+//   - Both stores check each layer they unpack against the config's diff
+//     IDs with a SHA-256 digester (moby layer/layer_store.go, containerd
+//     core/unpack/unpacker.go).
+//
+// The manifest itself may have any digest: the archive names it by its
+// SHA-256 (writeArchive). Rewriting the manifest to SHA-256 digests would
+// make an image the registry does not have, with another manifest digest
+// for the containerd store's ID, so an image named otherwise is refused
+// before anything is sent.
+func checkDigests(img ggcrv1.Image) error {
+	m, err := img.Manifest()
+	if err != nil {
+		return fmt.Errorf("reading the image manifest: %w", err)
+	}
+	var bad []string
+	if m.Config.Digest.Algorithm != "sha256" {
+		bad = append(bad, "its config "+m.Config.Digest.String())
+	}
+	for i, l := range m.Layers {
+		if l.Digest.Algorithm != "sha256" {
+			bad = append(bad, fmt.Sprintf("layer %d %s", i, l.Digest))
+		}
+	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("reading the image config: %w", err)
+	}
+	for i, d := range cfg.RootFS.DiffIDs {
+		if d.Algorithm != "sha256" {
+			bad = append(bad, fmt.Sprintf("layer %d's diff ID %s", i, d))
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	first := bad[0]
+	if len(bad) > 1 {
+		first = fmt.Sprintf("%s and %d more", first, len(bad)-1)
+	}
+	return fmt.Errorf("it names %s by a digest other than sha256, and Docker's image load resolves an archive's blobs and layers only by their SHA-256 digests; have the daemon pull it, without load_images_over_ssh, or publish it with SHA-256 digests", first)
 }
 
 // configMatches returns nil if img's config is for platform, under the
@@ -473,7 +566,9 @@ func watchDial(dial func(ctx context.Context, network, addr string) (net.Conn, e
 //     digest is neither.
 //
 // The blobs are the registry's: the manifest, the config and the layers as
-// stored, compressed.
+// stored, compressed. The manifest is named by its SHA-256 (ggcr's
+// Digest), whatever digest it was read by; the config and the layers by
+// the digests the manifest names them by (see checkDigests).
 func writeArchive(w io.Writer, tag name.Tag, img ggcrv1.Image) error {
 	named, err := reference.ParseNormalizedNamed(tag.String())
 	if err != nil {
@@ -495,10 +590,15 @@ func writeArchive(w io.Writer, tag name.Tag, img ggcrv1.Image) error {
 	if err != nil {
 		return err
 	}
-	configDigest, err := img.ConfigName()
+	// The config goes under the digest the manifest names it by, as each
+	// layer does under its descriptor's (ggcr's remote layer Digest), so
+	// the layout is consistent whatever the algorithm. checkDigests has
+	// made it SHA-256, the only one an importer resolves.
+	m, err := img.Manifest()
 	if err != nil {
 		return err
 	}
+	configDigest := m.Config.Digest
 	layers, err := img.Layers()
 	if err != nil {
 		return err
