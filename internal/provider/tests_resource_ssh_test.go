@@ -190,6 +190,10 @@ resource "imagetest_tests" "foo" {
   timeout = "10m"
 }
 `, store, host.port, host.keyPath, host.knownHosts, canary.String(), sshSandboxBase, egressTarget),
+					// With IMAGETEST_SKIP_ALL set, the resource skips the
+					// run and the step succeeds without the script's
+					// inspect or run, so the test asserts the run happened.
+					Check: resource.TestCheckResourceAttr("imagetest_tests.foo", "skipped", "false"),
 				}},
 			})
 
