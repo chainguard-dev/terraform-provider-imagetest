@@ -5,10 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -250,4 +253,132 @@ func TestBaseTagsRunAttempt(t *testing.T) {
 	tags := (&driver{}).baseTags("x")
 	assert.Equal(t, "1234567890", tags["imagetest:run-id"])
 	assert.Equal(t, "2", tags["imagetest:run-attempt"])
+}
+
+// TestPlace checks the order placement tries instance types and availability
+// zones in: every zone for one type before any zone for the next, so a
+// fallback type is used only when no zone can run the types before it.
+func TestPlace(t *testing.T) {
+	noCapacity := fmt.Errorf("creating instance: %w", &smithy.GenericAPIError{
+		Code:    "InsufficientInstanceCapacity",
+		Message: "We currently do not have sufficient g6f.large capacity in the Availability Zone you requested (us-west-2a).",
+	})
+	denied := fmt.Errorf("creating instance: %w", &smithy.GenericAPIError{Code: "UnauthorizedOperation"})
+	zones := []string{"us-west-2a", "us-west-2b"}
+
+	tests := []struct {
+		name          string
+		instanceTypes []ec2types.InstanceType
+		// results maps "type/zone" to the launch error; a missing attempt succeeds.
+		results   map[string]error
+		wantTried []string
+		wantErr   string
+	}{
+		{
+			name:          "first type launches in the first zone",
+			instanceTypes: []ec2types.InstanceType{"g6f.large", "g6.xlarge"},
+			wantTried:     []string{"g6f.large/us-west-2a"},
+		},
+		{
+			name:          "first type launches in a later zone, no fallback",
+			instanceTypes: []ec2types.InstanceType{"g6f.large", "g6.xlarge"},
+			results:       map[string]error{"g6f.large/us-west-2a": noCapacity},
+			wantTried:     []string{"g6f.large/us-west-2a", "g6f.large/us-west-2b"},
+		},
+		{
+			name:          "fallback type only after every zone refused the first",
+			instanceTypes: []ec2types.InstanceType{"g6f.large", "g6.xlarge"},
+			results: map[string]error{
+				"g6f.large/us-west-2a": noCapacity,
+				"g6f.large/us-west-2b": noCapacity,
+			},
+			wantTried: []string{"g6f.large/us-west-2a", "g6f.large/us-west-2b", "g6.xlarge/us-west-2a"},
+		},
+		{
+			name:          "an error that is not zone-scoped stops the search",
+			instanceTypes: []ec2types.InstanceType{"g6f.large", "g6.xlarge"},
+			results:       map[string]error{"g6f.large/us-west-2a": denied},
+			wantTried:     []string{"g6f.large/us-west-2a"},
+			wantErr:       "creating instance: api error UnauthorizedOperation",
+		},
+		{
+			name:          "one type, no zone can run it",
+			instanceTypes: []ec2types.InstanceType{"g6f.large"},
+			results: map[string]error{
+				"g6f.large/us-west-2a": noCapacity,
+				"g6f.large/us-west-2b": noCapacity,
+			},
+			wantTried: []string{"g6f.large/us-west-2a", "g6f.large/us-west-2b"},
+			wantErr:   "no availability zone in us-west-2 could run instance type g6f.large (tried [us-west-2a us-west-2b])",
+		},
+		{
+			name:          "no zone can run any type",
+			instanceTypes: []ec2types.InstanceType{"g6f.large", "g6.xlarge"},
+			results: map[string]error{
+				"g6f.large/us-west-2a": noCapacity,
+				"g6f.large/us-west-2b": noCapacity,
+				"g6.xlarge/us-west-2a": noCapacity,
+				"g6.xlarge/us-west-2b": noCapacity,
+			},
+			wantTried: []string{
+				"g6f.large/us-west-2a", "g6f.large/us-west-2b",
+				"g6.xlarge/us-west-2a", "g6.xlarge/us-west-2b",
+			},
+			wantErr: "no availability zone in us-west-2 could run instance type g6f.large or g6.xlarge (tried [us-west-2a us-west-2b])",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var tried []string
+			err := place(t.Context(), "us-west-2", tc.instanceTypes, zones, func(it ec2types.InstanceType, az string) error {
+				attempt := string(it) + "/" + az
+				tried = append(tried, attempt)
+				return tc.results[attempt]
+			})
+			if !slices.Equal(tried, tc.wantTried) {
+				t.Errorf("tried %v, want %v", tried, tc.wantTried)
+			}
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("place() = %v, want no error", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("place() = %v, want an error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestInstanceTypes checks the list placement tries: the instance type first,
+// then the fallbacks in order, without empty or repeated entries.
+func TestInstanceTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want []ec2types.InstanceType
+	}{
+		{
+			name: "no fallbacks",
+			cfg:  Config{InstanceType: "g6f.large"},
+			want: []ec2types.InstanceType{"g6f.large"},
+		},
+		{
+			name: "fallbacks keep their order",
+			cfg:  Config{InstanceType: "g6f.large", FallbackInstanceTypes: []string{"g6.xlarge", "g5.xlarge"}},
+			want: []ec2types.InstanceType{"g6f.large", "g6.xlarge", "g5.xlarge"},
+		},
+		{
+			name: "blank and repeated fallbacks are dropped",
+			cfg:  Config{InstanceType: "g6f.large", FallbackInstanceTypes: []string{"", " ", "g6f.large", " g6.xlarge", "g6.xlarge"}},
+			want: []ec2types.InstanceType{"g6f.large", "g6.xlarge"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.instanceTypes(); !slices.Equal(got, tc.want) {
+				t.Errorf("instanceTypes() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

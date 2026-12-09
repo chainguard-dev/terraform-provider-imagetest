@@ -178,6 +178,7 @@ type EC2DriverResourceModel struct {
 	Region              types.String                      `tfsdk:"region"`
 	AMI                 types.String                      `tfsdk:"ami"`
 	InstanceType        types.String                      `tfsdk:"instance_type"`
+	FallbackTypes       []types.String                    `tfsdk:"fallback_instance_types"`
 	RootVolumeSize      types.Int64                       `tfsdk:"root_volume_size"`
 	InstanceProfileName types.String                      `tfsdk:"instance_profile_name"`
 	SubnetCIDR          types.String                      `tfsdk:"subnet_cidr"`
@@ -651,6 +652,11 @@ kubectl rollout status deployment/coredns -n kube-system --timeout=60s
 		}
 
 		driverCfg.OnFailure = driversCfg.EC2.OnFailure
+
+		// Capture fallback instance types
+		for _, t := range driversCfg.EC2.FallbackTypes {
+			driverCfg.FallbackInstanceTypes = append(driverCfg.FallbackInstanceTypes, t.ValueString())
+		}
 
 		// Capture setup commands
 		for _, cmd := range driversCfg.EC2.SetupCommands {
@@ -1201,6 +1207,11 @@ var driverResourceSchemaEC2 = schema.SingleNestedAttribute{
 		},
 		"instance_type": schema.StringAttribute{
 			Description: "The EC2 instance type (default: t3.medium).",
+			Optional:    true,
+		},
+		"fallback_instance_types": schema.ListAttribute{
+			Description: "Instance types to fall back to, in order, when no availability zone in the region can run `instance_type` (no capacity, or the type is not offered there). Each is tried in every zone before the next. List only types the same AMI, user data and tests work on. Other launch errors are not retried.",
+			ElementType: types.StringType,
 			Optional:    true,
 		},
 		"root_volume_size": schema.Int64Attribute{

@@ -2,6 +2,8 @@ package ec2
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
@@ -21,6 +23,11 @@ type Config struct {
 	SSHUser        string // default: ubuntu
 	SSHPort        int32  // default: 22
 	Shell          string // default: bash
+
+	// FallbackInstanceTypes are tried in order, each in every availability
+	// zone, when no zone can run InstanceType (or the fallback before it).
+	// They must work with the same AMI, user data and tests as InstanceType.
+	FallbackInstanceTypes []string
 
 	// Optional - created/detected if empty
 	InstanceProfileName string
@@ -126,6 +133,16 @@ func (c *Config) validate() error {
 	return nil
 }
 
-func (c *Config) instanceType() types.InstanceType {
-	return types.InstanceType(c.InstanceType)
+// instanceTypes returns the instance types to try, in order: InstanceType,
+// then each of FallbackInstanceTypes that is not blank or already listed.
+func (c *Config) instanceTypes() []types.InstanceType {
+	out := []types.InstanceType{types.InstanceType(c.InstanceType)}
+	for _, t := range c.FallbackInstanceTypes {
+		t = strings.TrimSpace(t)
+		it := types.InstanceType(t)
+		if t != "" && !slices.Contains(out, it) {
+			out = append(out, it)
+		}
+	}
+	return out
 }

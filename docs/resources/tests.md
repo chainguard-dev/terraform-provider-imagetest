@@ -155,6 +155,7 @@ Optional:
 - `device_mounts` (List of String) Device mounts for the test container (format: src:dst).
 - `env` (Map of String) Environment variables for setup commands and container.
 - `existing_instance` (Attributes, Deprecated) Deprecated: use the `ssh` driver, which runs tests on an existing host without AWS clients and requires a pinned host key. Use an existing instance instead of creating new resources. (see [below for nested schema](#nestedatt--drivers--ec2--existing_instance))
+- `fallback_instance_types` (List of String) Instance types to fall back to, in order, when no availability zone in the region can run `instance_type` (no capacity, or the type is not offered there). Each is tried in every zone before the next. List only types the same AMI, user data and tests work on. Other launch errors are not retried.
 - `gpus` (String) GPUs to mount in the test container. Use 'all' for all GPUs, or a number like '1' or '2'.
 - `instance_profile_name` (String) IAM instance profile name. If not specified, one is created with ECR read-only permissions. ECR images are pulled with this profile, so a custom profile needs ECR read access, and cross-account repositories must allow it.
 - `instance_type` (String) The EC2 instance type (default: t3.medium).
