@@ -244,7 +244,7 @@ func (d *driver) setupNewInstance(ctx context.Context) error {
 	}
 	span.AddEvent("ec2.setup.complete")
 
-	log.Info("EC2 driver setup complete", "instance_id", d.instance.id, "public_ip", d.instance.publicIP)
+	log.Info("EC2 driver setup complete", "instance_id", d.instance.id, "instance_type", d.instance.instanceType, "public_ip", d.instance.publicIP)
 
 	if d.cfg.SkipTeardown {
 		log.Info("IMAGETEST_SKIP_TEARDOWN is set - resources will not be cleaned up",
@@ -265,11 +265,12 @@ func (d *driver) setupNewInstance(ctx context.Context) error {
 var azSuffixes = []string{"a", "b", "c", "d"}
 
 // createPlacement launches the instance, trying availability zones in random
-// order until one works. Subnets are AZ-bound, so each attempt gets its own
-// subnet; a failed attempt's subnet is deleted immediately and never
-// registered on the teardown stack - only the successful subnet+instance pair
-// lands there, as a single teardown that terminates the instance before
-// deleting its subnet.
+// order until one works, first for the configured instance type and then for
+// each fallback instance type (see place). Subnets are AZ-bound, so each
+// attempt gets its own subnet; a failed attempt's subnet is deleted
+// immediately and never registered on the teardown stack - only the
+// successful subnet+instance pair lands there, as a single teardown that
+// terminates the instance before deleting its subnet.
 func (d *driver) createPlacement(ctx context.Context, profileName string) error {
 	log := clog.FromContext(ctx)
 
@@ -289,7 +290,7 @@ func (d *driver) createPlacement(ctx context.Context, profileName string) error 
 		candidates[i], candidates[j] = candidates[j], candidates[i]
 	})
 
-	for _, az := range candidates {
+	return place(ctx, d.cfg.Region, d.cfg.instanceTypes(), candidates, func(instanceType ec2types.InstanceType, az string) error {
 		sn := &subnet{
 			client: d.ec2,
 			vpcID:  d.cfg.VPCID,
@@ -299,17 +300,13 @@ func (d *driver) createPlacement(ctx context.Context, profileName string) error 
 		}
 		snTeardown, err := sn.create(ctx)
 		if err != nil {
-			if isAZRetryable(err) {
-				log.Warn("availability zone unusable, trying next", "az", az, "error", err)
-				continue
-			}
 			return fmt.Errorf("creating subnet in %s: %w", az, err)
 		}
 
 		inst := &instance{
 			client:          d.ec2,
 			ami:             d.cfg.AMI,
-			instanceType:    d.cfg.instanceType(),
+			instanceType:    instanceType,
 			rootVolumeSize:  d.cfg.RootVolumeSize,
 			subnetID:        sn.id,
 			securityGroupID: d.sg.id,
@@ -341,16 +338,46 @@ func (d *driver) createPlacement(ctx context.Context, profileName string) error 
 		if terr := cleanupNow(ctx, snTeardown); terr != nil {
 			log.Warn("cleaning up subnet after failed launch", "az", az, "error", terr)
 		}
+		return fmt.Errorf("creating instance: %w", err)
+	})
+}
 
-		if !isAZRetryable(err) {
-			return fmt.Errorf("creating instance: %w", err)
+// place calls launch for each instance type in each availability zone until
+// one launch succeeds. It tries every zone for one instance type before any
+// zone for the next, so a fallback type is used only when no zone can run
+// the types before it. An error that is not zone-scoped (see isAZRetryable)
+// ends the search and is returned as is.
+func place(ctx context.Context, region string, instanceTypes []ec2types.InstanceType, zones []string, launch func(ec2types.InstanceType, string) error) error {
+	log := clog.FromContext(ctx)
+
+	for i, instanceType := range instanceTypes {
+		for _, az := range zones {
+			err := launch(instanceType, az)
+			if err == nil {
+				if i > 0 {
+					log.Warn("launched a fallback instance type",
+						"instance_type", instanceType, "az", az, "wanted", instanceTypes[0])
+				}
+				return nil
+			}
+			if !isAZRetryable(err) {
+				return err
+			}
+			log.Warn("availability zone unusable, trying next",
+				"instance_type", instanceType, "az", az, "error", err)
 		}
-		log.Warn("availability zone unusable, trying next",
-			"instance_type", d.cfg.instanceType(), "az", az, "error", err)
+		if i+1 < len(instanceTypes) {
+			log.Warn("no availability zone could run the instance type, trying the next one",
+				"instance_type", instanceType, "next", instanceTypes[i+1])
+		}
 	}
 
+	tried := make([]string, len(instanceTypes))
+	for i, instanceType := range instanceTypes {
+		tried[i] = string(instanceType)
+	}
 	return fmt.Errorf("no availability zone in %s could run instance type %s (tried %v)",
-		d.cfg.Region, d.cfg.instanceType(), candidates)
+		region, strings.Join(tried, " or "), zones)
 }
 
 // cleanupTimeout bounds a cleanup that runs outside the teardown stack.

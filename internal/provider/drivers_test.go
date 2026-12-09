@@ -7,6 +7,8 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // TestLoadDriverK3sInDockerKubeconfigCleanup checks that the temp file
@@ -92,5 +94,55 @@ func TestPrePullRefs(t *testing.T) {
 
 	if got := prePullRefs(nil); len(got) != 0 {
 		t.Errorf("prePullRefs(nil) = %v, want empty", got)
+	}
+}
+
+// TestEC2DriverModelDecodes checks that an ec2 driver configuration decodes
+// into its model, fallback_instance_types included. The schema and the
+// model name each attribute separately, and a mismatch between them only
+// fails when Terraform decodes a configuration.
+func TestEC2DriverModelDecodes(t *testing.T) {
+	ctx := t.Context()
+
+	objType := driverResourceSchemaEC2.GetType()
+	tfType, ok := objType.TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatalf("ec2 driver schema type is %T, want an object", objType.TerraformType(ctx))
+	}
+
+	// Every attribute null, as in a configuration that leaves it out.
+	vals := make(map[string]tftypes.Value, len(tfType.AttributeTypes))
+	for attr, typ := range tfType.AttributeTypes {
+		vals[attr] = tftypes.NewValue(typ, nil)
+	}
+	vals["instance_type"] = tftypes.NewValue(tftypes.String, "g6f.large")
+	vals["fallback_instance_types"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+		tftypes.NewValue(tftypes.String, "g6.xlarge"),
+		tftypes.NewValue(tftypes.String, "g5.xlarge"),
+	})
+
+	val, err := objType.ValueFromTerraform(ctx, tftypes.NewValue(tfType, vals))
+	if err != nil {
+		t.Fatalf("ValueFromTerraform: %v", err)
+	}
+	obj, ok := val.(types.Object)
+	if !ok {
+		t.Fatalf("ec2 driver value is %T, want types.Object", val)
+	}
+
+	var model EC2DriverResourceModel
+	if diags := obj.As(ctx, &model, basetypes.ObjectAsOptions{}); diags.HasError() {
+		t.Fatalf("decoding the ec2 driver configuration: %v", diags)
+	}
+
+	if got := model.InstanceType.ValueString(); got != "g6f.large" {
+		t.Errorf("instance_type = %q, want g6f.large", got)
+	}
+	var got []string
+	for _, v := range model.FallbackTypes {
+		got = append(got, v.ValueString())
+	}
+	if want := []string{"g6.xlarge", "g5.xlarge"}; !slices.Equal(got, want) {
+		t.Errorf("fallback_instance_types = %v, want %v", got, want)
 	}
 }
