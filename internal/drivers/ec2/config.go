@@ -29,7 +29,7 @@ type Config struct {
 	// Test execution
 	SetupCommands []string
 	Env           map[string]string
-	UserData      string
+	UserData      string // cloud-init user data as given; the driver encodes it
 
 	// Container
 	VolumeMounts []string
@@ -48,7 +48,11 @@ type Config struct {
 
 	// Operational
 	SkipTeardown bool
-	Timeouts     drivers.Timeouts
+	// SkipTeardownOnFailure is IMAGETEST_SKIP_TEARDOWN_ON_FAILURE. Like
+	// SkipTeardown it may keep the instance for debugging, so the instance
+	// does not power itself off at the run's deadline.
+	SkipTeardownOnFailure bool
+	Timeouts              drivers.Timeouts
 
 	// Use existing instance (skips resource creation). This mode is
 	// deprecated in favor of the ssh driver, which runs tests on a host

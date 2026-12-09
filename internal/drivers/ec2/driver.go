@@ -53,6 +53,13 @@ type driver struct {
 	profile  *instanceProfile
 	instance *instance
 
+	// deadline is when the instance stops being useful to the run, written
+	// to imagetest:expires on every resource. When selfTerminate is set the
+	// instance also powers itself off then, so a run killed before its
+	// teardown does not leak it.
+	deadline      time.Time
+	selfTerminate bool
+
 	// host is the instance as a Docker host over SSH. It is set once the
 	// instance is reachable: after launch, or at Setup in existing instance
 	// mode, and stays nil when Setup fails before that.
@@ -65,15 +72,19 @@ func NewDriver(id string, cfg Config, ec2Client *ec2.Client, iamClient *iam.Clie
 		return nil, err
 	}
 	return &driver{
-		id:    id,
-		cfg:   cfg,
-		stack: harness.NewStack(),
-		ec2:   ec2Client,
-		iam:   iamClient,
+		id:       id,
+		cfg:      cfg,
+		stack:    harness.NewStack(),
+		ec2:      ec2Client,
+		iam:      iamClient,
+		deadline: time.Now().Add(defaultLifetime),
 	}, nil
 }
 
 func (d *driver) Setup(ctx context.Context) error {
+	// Before the setup timeout narrows ctx: the instance outlives setup.
+	d.setDeadline(ctx, time.Now(), cgDeadline())
+
 	ctx, cancel := d.cfg.Timeouts.SetupContext(ctx)
 	defer cancel()
 
@@ -81,6 +92,28 @@ func (d *driver) Setup(ctx context.Context) error {
 		return d.setupExistingInstance(ctx)
 	}
 	return d.setupNewInstance(ctx)
+}
+
+// setDeadline sets the run's deadline, and whether the instance powers
+// itself off then. An instance that teardown may keep for debugging does
+// not, and its imagetest:expires is at least defaultLifetime away, so a
+// reaper leaves it for someone to inspect after the run.
+func (d *driver) setDeadline(ctx context.Context, now time.Time, cgDeadline string) {
+	deadline, known := runDeadline(ctx, now, cgDeadline)
+	if d.cfg.SkipTeardown || d.cfg.SkipTeardownOnFailure {
+		d.deadline = later(deadline, now.Add(defaultLifetime))
+		d.selfTerminate = false
+		return
+	}
+	d.deadline = deadline
+	d.selfTerminate = known
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (d *driver) setupExistingInstance(ctx context.Context) error {
@@ -141,7 +174,8 @@ func (d *driver) setupNewInstance(ctx context.Context) error {
 	span := trace.SpanFromContext(ctx)
 
 	d.name = "imagetest-ec2-" + uuid.New().String()[:8]
-	log.Info("setting up EC2 driver", "name", d.name, "vpc_id", d.cfg.VPCID)
+	log.Info("setting up EC2 driver", "name", d.name, "vpc_id", d.cfg.VPCID,
+		"deadline", d.deadline.UTC().Format(time.RFC3339), "self_terminate", d.selfTerminate)
 
 	d.sg = &securityGroup{
 		client:  d.ec2,
@@ -239,6 +273,14 @@ var azSuffixes = []string{"a", "b", "c", "d"}
 func (d *driver) createPlacement(ctx context.Context, profileName string) error {
 	log := clog.FromContext(ctx)
 
+	userData := d.cfg.UserData
+	if d.selfTerminate {
+		var err error
+		if userData, err = userDataWithDeadline(d.cfg.UserData, d.deadline); err != nil {
+			return fmt.Errorf("adding the deadline to user data: %w", err)
+		}
+	}
+
 	candidates := make([]string, len(azSuffixes))
 	for i, suffix := range azSuffixes {
 		candidates[i] = d.cfg.Region + suffix
@@ -273,7 +315,8 @@ func (d *driver) createPlacement(ctx context.Context, profileName string) error 
 			securityGroupID: d.sg.id,
 			keyName:         d.key.name,
 			profileName:     profileName,
-			userData:        d.cfg.UserData,
+			userData:        userData,
+			terminateOnStop: d.selfTerminate,
 			sshPort:         d.cfg.SSHPort,
 			tags:            d.buildTags(d.name + "-instance"),
 		}
@@ -293,8 +336,9 @@ func (d *driver) createPlacement(ctx context.Context, profileName string) error 
 			return nil
 		}
 
-		// This attempt's subnet is not on the stack - clean it up now.
-		if terr := snTeardown(ctx); terr != nil {
+		// This attempt's subnet is not on the stack - clean it up now, even
+		// when the launch failed because ctx is done.
+		if terr := cleanupNow(ctx, snTeardown); terr != nil {
 			log.Warn("cleaning up subnet after failed launch", "az", az, "error", terr)
 		}
 
@@ -307,6 +351,17 @@ func (d *driver) createPlacement(ctx context.Context, profileName string) error 
 
 	return fmt.Errorf("no availability zone in %s could run instance type %s (tried %v)",
 		d.cfg.Region, d.cfg.instanceType(), candidates)
+}
+
+// cleanupTimeout bounds a cleanup that runs outside the teardown stack.
+const cleanupTimeout = 5 * time.Minute
+
+// cleanupNow runs teardown with ctx's values but not its cancellation, so a
+// resource created before ctx was cancelled or timed out is still removed.
+func cleanupNow(ctx context.Context, teardown Teardown) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	return teardown(ctx)
 }
 
 func (d *driver) create(ctx context.Context, r resource) error {
@@ -476,7 +531,7 @@ func (d *driver) baseTags(name string) map[string]string {
 		"imagetest:driver":    "ec2",
 		"imagetest:test-name": d.name,
 		"imagetest:test-id":   d.id,
-		"imagetest:expires":   time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+		"imagetest:expires":   d.deadline.UTC().Format(time.RFC3339),
 		"Team":                "Containers",
 		"Project":             "terraform-provider-imagetest",
 	}
@@ -491,6 +546,9 @@ func (d *driver) baseTags(name string) map[string]string {
 		}
 		if v := os.Getenv("GITHUB_RUN_ID"); v != "" {
 			tags["imagetest:run-id"] = v
+		}
+		if v := os.Getenv("GITHUB_RUN_ATTEMPT"); v != "" {
+			tags["imagetest:run-attempt"] = v
 		}
 		if v := os.Getenv("GITHUB_SHA"); v != "" {
 			if len(v) > 8 {

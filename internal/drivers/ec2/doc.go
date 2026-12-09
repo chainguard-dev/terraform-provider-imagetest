@@ -48,8 +48,26 @@
 //  5. Security group deleted
 //  6. Subnet deleted
 //
-// All resources are tagged with imagetest:expires (2h from creation) for
-// aws-nuke fallback cleanup if teardown fails.
+// # When teardown never runs
+//
+// A run killed outright (for example by CI that kills steps at CG_DEADLINE
+// without a signal) runs no teardown, so the instance ends itself. Setup takes
+// the run's deadline: the earlier of CG_DEADLINE and the tests resource's
+// timeout plus 15 minutes for diagnostics and teardown. The instance is
+// launched with shutdown behavior terminate and a cloud-init boothook, added
+// as a part of a multipart user_data next to the caller's own, that powers it
+// off at that time, which terminates it and frees its subnet. Shutting the
+// instance down from inside, for any reason, therefore terminates it. With no
+// deadline known, the instance is launched as before and the deadline is 2h
+// from Setup. When IMAGETEST_SKIP_TEARDOWN or
+// IMAGETEST_SKIP_TEARDOWN_ON_FAILURE may keep the instance for debugging, it
+// is launched as before and the deadline is the later of the run's deadline
+// and 2h from Setup.
+//
+// All resources are tagged with imagetest:expires, the deadline in UTC, for
+// fallback cleanup: an expired subnet with no network interfaces is unused.
+// In GitHub Actions they are also tagged with imagetest:run-id and
+// imagetest:run-attempt.
 //
 // # Shared host code
 //

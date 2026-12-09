@@ -2,6 +2,7 @@ package ec2
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -26,7 +27,10 @@ type instance struct {
 	securityGroupID string
 	keyName         string
 	profileName     string
-	userData        string
+	userData        string // as cloud-init reads it; base64 encoded at launch
+	// terminateOnStop makes a shutdown from inside the instance terminate
+	// it, so the deadline boothook frees it rather than stopping it.
+	terminateOnStop bool
 	sshPort         int32
 	tags            []types.Tag
 
@@ -73,9 +77,7 @@ func isAZRetryable(err error) bool {
 	return false
 }
 
-func (i *instance) create(ctx context.Context) (Teardown, error) {
-	log := clog.FromContext(ctx)
-
+func (i *instance) runInput() *ec2.RunInstancesInput {
 	input := &ec2.RunInstancesInput{
 		ImageId:      aws.String(i.ami),
 		InstanceType: i.instanceType,
@@ -109,8 +111,20 @@ func (i *instance) create(ctx context.Context) (Teardown, error) {
 	}
 
 	if i.userData != "" {
-		input.UserData = aws.String(i.userData)
+		input.UserData = aws.String(base64.StdEncoding.EncodeToString([]byte(i.userData)))
 	}
+
+	if i.terminateOnStop {
+		input.InstanceInitiatedShutdownBehavior = types.ShutdownBehaviorTerminate
+	}
+
+	return input
+}
+
+func (i *instance) create(ctx context.Context) (Teardown, error) {
+	log := clog.FromContext(ctx)
+
+	input := i.runInput()
 
 	// Retry RunInstances to handle IAM eventual consistency.
 	// The instance profile may not be immediately available after creation.
