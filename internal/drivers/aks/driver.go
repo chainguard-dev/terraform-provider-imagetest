@@ -561,6 +561,9 @@ func (k *driver) createRoleAssignment(ctx context.Context, scope, principalID, r
 				PrincipalID:      new(principalID),
 				RoleDefinitionID: new(roleDefinitionID),
 				PrincipalType:    principalType,
+				// Lets a sweep find the assignments of a run that was
+				// killed before its teardown deleted them.
+				Description: new("imagetest:" + k.clusterName),
 			},
 		},
 		nil,

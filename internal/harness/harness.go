@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -104,18 +105,17 @@ func (r *Stack) Teardown(ctx context.Context) error {
 
 	var errs []error
 	for i := range slices.Backward(r.stack) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			if err := r.stack[i](ctx); err != nil {
-				errs = append(errs, err)
-			}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("%d resources not torn down: %w", i+1, err))
+			break
+		}
+		if err := r.stack[i](ctx); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
 	if len(errs) > 0 {
-		return fmt.Errorf("failed to tear down resources: %v", errs)
+		return fmt.Errorf("failed to tear down resources: %w", errors.Join(errs...))
 	}
 
 	return nil
