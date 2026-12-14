@@ -35,7 +35,7 @@ func TestStackTeardownDeadline(t *testing.T) {
 			t.Errorf("Teardown() = %v, want it to wrap %v", err, want)
 		}
 	}
-	if err != nil && !strings.Contains(err.Error(), "1 resources not torn down") {
+	if err != nil && !strings.Contains(err.Error(), "1 of 3 resources not torn down") {
 		t.Errorf("Teardown() = %v, want it to count the 1 resource not reached", err)
 	}
 	if reached {
