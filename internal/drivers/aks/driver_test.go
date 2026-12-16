@@ -5,17 +5,21 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/harness"
 	"k8s.io/client-go/kubernetes"
@@ -207,5 +211,44 @@ current-context: aks
 		if !slices.Equal(scopes, []string{aksServerScope}) {
 			t.Errorf("token requested for scopes %q, want %q", scopes, aksServerScope)
 		}
+	}
+}
+
+// roleTransport answers every request with 201, recording the bodies.
+type roleTransport struct{ bodies []string }
+
+func (rt *roleTransport) Do(req *http.Request) (*http.Response, error) {
+	b, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	rt.bodies = append(rt.bodies, string(b))
+	return &http.Response{
+		StatusCode: http.StatusCreated,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader("{}")),
+		Request:    req,
+	}, nil
+}
+
+// TestRoleAssignmentDescription checks that an assignment the driver creates
+// carries the imagetest:<cluster> description a sweep matches on.
+func TestRoleAssignmentDescription(t *testing.T) {
+	rt := &roleTransport{}
+	client, err := armauthorization.NewRoleAssignmentsClient("sub",
+		&expiringCredential{lifetimes: []time.Duration{time.Hour}},
+		&arm.ClientOptions{
+			Transport: rt,
+			Retry:     policy.RetryOptions{MaxRetries: -1},
+		})
+	if err != nil {
+		t.Fatalf("NewRoleAssignmentsClient: %v", err)
+	}
+	k := &driver{clusterName: "imagetest-abcd1234", stack: harness.NewStack(), roleClient: client}
+	if err := k.createRoleAssignment(t.Context(), "/subscriptions/sub/resourceGroups/rg", "principal", "role", nil); err != nil {
+		t.Fatalf("createRoleAssignment: %v", err)
+	}
+	if len(rt.bodies) != 1 || !strings.Contains(rt.bodies[0], `"description":"imagetest:imagetest-abcd1234"`) {
+		t.Errorf("request bodies = %q, want one with description imagetest:imagetest-abcd1234", rt.bodies)
 	}
 }
