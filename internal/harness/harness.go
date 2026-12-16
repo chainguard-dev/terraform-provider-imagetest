@@ -95,7 +95,7 @@ func (r *Stack) Teardown(ctx context.Context) error {
 	case <-ctx.Done():
 		n := len(r.stack)
 		r.mu.Unlock()
-		return fmt.Errorf("%d of %d resources not torn down: %w", n, n, ctx.Err())
+		return fmt.Errorf("%d of %d cleanup steps skipped: %w", n, n, ctx.Err())
 	case <-r.done:
 		r.mu.Unlock()
 		return fmt.Errorf("teardown already done")
@@ -107,7 +107,7 @@ func (r *Stack) Teardown(ctx context.Context) error {
 	var errs []error
 	for i := range slices.Backward(r.stack) {
 		if err := ctx.Err(); err != nil {
-			errs = append(errs, fmt.Errorf("%d of %d resources not torn down: %w", i+1, len(r.stack), err))
+			errs = append(errs, fmt.Errorf("%d of %d cleanup steps skipped: %w", i+1, len(r.stack), err))
 			break
 		}
 		if err := r.stack[i](ctx); err != nil {
