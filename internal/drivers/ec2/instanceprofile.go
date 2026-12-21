@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/chainguard-dev/clog"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
 )
 
 const ecrReadOnlyPolicyArn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
@@ -43,12 +44,16 @@ func (p *instanceProfile) create(ctx context.Context) (Teardown, error) {
 		return nil, fmt.Errorf("marshaling trust policy: %w", err)
 	}
 
-	_, err = p.client.CreateRole(ctx, &iam.CreateRoleInput{
+	input := &iam.CreateRoleInput{
 		RoleName:                 aws.String(p.roleName),
 		AssumeRolePolicyDocument: aws.String(string(trustPolicyJSON)),
 		Description:              aws.String("imagetest EC2 driver IAM role"),
 		Tags:                     p.tags,
-	})
+	}
+	if err := configureChildRole(input); err != nil {
+		return nil, err
+	}
+	_, err = p.client.CreateRole(ctx, input)
 	if err != nil {
 		return nil, fmt.Errorf("creating IAM role: %w", err)
 	}
@@ -122,4 +127,16 @@ func (p *instanceProfile) create(ctx context.Context) (Teardown, error) {
 	}
 
 	return teardown, nil
+}
+
+func configureChildRole(input *iam.CreateRoleInput) error {
+	prefix, err := childiam.Account()
+	if err != nil {
+		return err
+	}
+	if prefix != "" {
+		input.Path = aws.String(childiam.Path)
+		input.PermissionsBoundary = aws.String(prefix + "policy/landing-zone-credproducer-child-boundary")
+	}
+	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/docker"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/pod"
 	"github.com/charmbracelet/log"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -285,6 +286,10 @@ metadata:
 {{- range $key, $value := .Tags }}
     {{ $key | printf "%q" }}: {{ $value | printf "%q" }}
 {{- end }}
+{{- if .ChildAccount }}
+iam:
+  serviceRoleARN: "{{ .ChildAccount }}role/credproducer-child/imgtest-eks-cluster"
+{{- end }}
 vpc:
   nat:
     # Nodes live in public subnets, so a NAT gateway is dead weight.
@@ -299,12 +304,17 @@ cloudWatch:
 		return fmt.Errorf("failed to parse cluster template: %w", err)
 	}
 
+	prefix, err := childiam.Account()
+	if err != nil {
+		return err
+	}
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
-		"ClusterName": k.clusterName,
-		"Region":      k.region,
-		"Version":     k.k8sVersion,
-		"Tags":        k.buildTags(),
+		"ChildAccount": prefix,
+		"ClusterName":  k.clusterName,
+		"Region":       k.region,
+		"Version":      k.k8sVersion,
+		"Tags":         k.buildTags(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to execute cluster template: %w", err)
@@ -320,7 +330,7 @@ cloudWatch:
 		return fmt.Errorf("failed to close config file: %w", err)
 	}
 
-	if err := k.eksctl(ctx, "create", "cluster", "--config-file="+configFile.Name(), "--kubeconfig="+k.kubeconfig); err != nil {
+	if err := k.run(ctx, "create", "cluster", "--config-file="+configFile.Name(), "--kubeconfig="+k.kubeconfig); err != nil {
 		return fmt.Errorf("eksctl create cluster: %w", err)
 	}
 
@@ -361,6 +371,11 @@ metadata:
   region: {{ .Region }}
 nodeGroups:
 - name: {{ .NodeGroup }}
+{{- if .ChildAccount }}
+  iam:
+    instanceRoleARN: "{{ .ChildAccount }}role/credproducer-child/imgtest-eks-node"
+    instanceProfileARN: "{{ .ChildAccount }}instance-profile/imgtest-eks-node"
+{{- end }}
   desiredCapacity: {{ .NodeCount }}
   amiFamily: {{ .AMIFamily }}
 {{- if .AMI }}
@@ -391,8 +406,13 @@ nodeGroups:
 		storageType = k.storage.Type
 	}
 
+	prefix, err := childiam.Account()
+	if err != nil {
+		return err
+	}
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
+		"ChildAccount": prefix,
 		"ClusterName":  k.clusterName,
 		"Region":       k.region,
 		"NodeGroup":    k.nodeGroup,
@@ -418,7 +438,7 @@ nodeGroups:
 		return fmt.Errorf("failed to close config file: %w", err)
 	}
 
-	if err := k.eksctl(ctx, "create", "nodegroup", "--config-file="+configFile.Name()); err != nil {
+	if err := k.run(ctx, "create", "nodegroup", "--config-file="+configFile.Name()); err != nil {
 		return fmt.Errorf("eksctl create nodegroup: %w", err)
 	}
 
@@ -485,6 +505,13 @@ func (k *driver) Setup(ctx context.Context) error {
 		k.clusterName = uid
 	}
 
+	// eksctl creates its own IAM role for a policy-based pod association.
+	// Reject it before creating any infrastructure until a bounded role is supplied.
+	if prefix, err := childiam.Account(); err != nil {
+		return err
+	} else if prefix != "" && len(k.podIdentityAssociations) > 0 {
+		return errors.New("bounded EKS requires pre-provisioned pod identity roles")
+	}
 	if err := k.createKubeconfig(); err != nil {
 		return err
 	}

@@ -48,3 +48,20 @@ You can also find the cluster in the AWS Console: https://us-west-2.console.aws.
 To reuse the cluster instead of creating a new one each time, you can run the tests with `IMAGETEST_EKS_SKIP_TEARDOWN=true`.
 
 Then, the next time you run the test, find the cluster that the last test created, and add `IMAGETEST_EKS_CLUSTER=imagetest-<uid>` to reuse the cluster.
+
+### Bounded AWS test roles
+
+Set `IMAGETEST_CHILD_ROLE_ACCOUNT` to the twelve-digit AWS account ID only
+after provisioning the roles below. Leave it unset for existing installations.
+The variable selects request shapes. Enforce the path and boundary in the
+runner's IAM policy even if a test changes its environment.
+
+* The EC2 driver creates temporary roles under `/credproducer-child/` with
+  the account's `landing-zone-credproducer-child-boundary`. Existing instance
+  profiles remain caller-managed.
+* Pre-provision `imgtest-eks-cluster` and `imgtest-eks-node` under
+  that path with the same boundary and a root-path instance profile
+  `imgtest-eks-node` pointing at the node role. The EKS driver supplies
+  their ARNs to eksctl. Validate node authentication for the path-bearing
+  role before switching a runner. Pod identity requests that would create
+  additional roles are rejected before cluster setup.
