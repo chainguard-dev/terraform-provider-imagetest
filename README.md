@@ -49,19 +49,28 @@ To reuse the cluster instead of creating a new one each time, you can run the te
 
 Then, the next time you run the test, find the cluster that the last test created, and add `IMAGETEST_EKS_CLUSTER=imagetest-<uid>` to reuse the cluster.
 
-### Bounded AWS test roles
+### Pre-provisioned AWS test roles
 
-Set `IMAGETEST_CHILD_ROLE_ACCOUNT` to the twelve-digit AWS account ID only
-after provisioning the roles below. Leave it unset for existing installations.
-The variable selects request shapes. Enforce the path and boundary in the
-runner's IAM policy even if a test changes its environment.
+By default the EC2 and EKS drivers create the IAM roles they need. For an
+account where the runner may not create roles, set these variables to the exact
+values that were deployed. Leave them all unset for existing installations.
 
-* The EC2 driver creates temporary roles under `/credproducer-child/` with
-  the account's `landing-zone-credproducer-child-boundary`. Existing instance
-  profiles remain caller-managed.
-* Pre-provision `imgtest-eks-cluster` and `imgtest-eks-node` under
-  that path with the same boundary and a root-path instance profile
-  `imgtest-eks-node` pointing at the node role. The EKS driver supplies
-  their ARNs to eksctl. Validate node authentication for the path-bearing
-  role before switching a runner. Pod identity requests that would create
-  additional roles are rejected before cluster setup.
+| Variable | Value |
+| --- | --- |
+| `IMAGETEST_CHILD_ROLE_ACCOUNT` | The twelve-digit AWS account ID. Turns the mode on. |
+| `IMAGETEST_EKS_CLUSTER_ROLE_ARN` | The EKS cluster role, under `/credproducer-child/`. |
+| `IMAGETEST_EKS_NODE_ROLE_ARN` | The EKS node role, under `/credproducer-child/`. |
+| `IMAGETEST_EKS_NODE_INSTANCE_PROFILE_ARN` | The instance profile that holds the node role. |
+
+The variables only choose which roles are requested. Enforce the limits in the
+runner's IAM policy, and check there or at deployment that each profile holds
+the intended role.
+
+* The EC2 driver requires `instance_profile_name` and creates no IAM resources.
+* The EKS driver requires all three ARNs. It creates clusters that use access
+  entries only, because `aws-auth` does not accept a role with a path. It
+  rejects pod identity associations, which would create roles, and
+  `IMAGETEST_EKS_CLUSTER`.
+* A node role identifies a node to every cluster that uses it. Within one
+  provider process, clusters that share a node role run one after another. Give
+  concurrent processes different node roles.

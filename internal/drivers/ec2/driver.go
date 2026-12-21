@@ -19,6 +19,7 @@ import (
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/harness"
 	issh "github.com/chainguard-dev/terraform-provider-imagetest/internal/ssh"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
@@ -70,6 +71,13 @@ func NewDriver(id string, cfg Config, ec2Client *ec2.Client, iamClient *iam.Clie
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
+	}
+	// A runner limited to pre-provisioned roles cannot create the temporary
+	// one. Say so before anything is created.
+	if account, err := childiam.Account(); err != nil {
+		return nil, err
+	} else if account != "" && cfg.ExistingInstance == nil && cfg.InstanceProfileName == "" {
+		return nil, fmt.Errorf("instance_profile_name is required when %s is set", childiam.AccountEnv)
 	}
 	return &driver{
 		id:       id,

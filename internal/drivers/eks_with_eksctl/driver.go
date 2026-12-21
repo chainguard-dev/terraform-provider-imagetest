@@ -52,6 +52,11 @@ type driver struct {
 	kcfg        *rest.Config
 	nodeGroup   string
 
+	// childRoles are the pre-provisioned roles to use, or nil to let eksctl
+	// create them. nodeRole is held from Setup until the cluster is deleted.
+	childRoles *childiam.EKSRoles
+	nodeRole   *nodeRoleLease
+
 	// run executes an eksctl command. Defaults to (*driver).eksctl; tests
 	// substitute it to exercise Teardown without eksctl or AWS.
 	run func(ctx context.Context, args ...string) error
@@ -156,6 +161,26 @@ func NewDriver(name string, opts Options) (drivers.Tester, error) {
 
 	if opts.Registries != nil {
 		k.registries = opts.Registries
+	}
+
+	// Reject unusable inputs here, not in Setup: the provider runs Teardown
+	// after a failed Setup, and that deletes the cluster named by
+	// IMAGETEST_EKS_CLUSTER.
+	roles, err := childiam.EKS()
+	if err != nil {
+		return nil, err
+	}
+	if roles != nil {
+		// eksctl creates an IAM role for each policy-based association.
+		if len(k.podIdentityAssociations) > 0 {
+			return nil, errors.New("pod identity associations are not supported with pre-provisioned EKS roles")
+		}
+		// An existing cluster may authenticate nodes through aws-auth, which
+		// does not accept a role with a path, or already use the node role.
+		if _, ok := os.LookupEnv("IMAGETEST_EKS_CLUSTER"); ok {
+			return nil, errors.New("IMAGETEST_EKS_CLUSTER is not supported with pre-provisioned EKS roles")
+		}
+		k.childRoles = roles
 	}
 
 	if _, err := exec.LookPath("eksctl"); err != nil {
@@ -286,9 +311,12 @@ metadata:
 {{- range $key, $value := .Tags }}
     {{ $key | printf "%q" }}: {{ $value | printf "%q" }}
 {{- end }}
-{{- if .ChildAccount }}
+{{- with .ChildRoles }}
 iam:
-  serviceRoleARN: "{{ .ChildAccount }}role/credproducer-child/imgtest-eks-cluster"
+  serviceRoleARN: {{ .ClusterRoleARN | printf "%q" }}
+accessConfig:
+  # Access entries only: aws-auth does not accept a role with a path.
+  authenticationMode: API
 {{- end }}
 vpc:
   nat:
@@ -304,17 +332,13 @@ cloudWatch:
 		return fmt.Errorf("failed to parse cluster template: %w", err)
 	}
 
-	prefix, err := childiam.Account()
-	if err != nil {
-		return err
-	}
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
-		"ChildAccount": prefix,
-		"ClusterName":  k.clusterName,
-		"Region":       k.region,
-		"Version":      k.k8sVersion,
-		"Tags":         k.buildTags(),
+		"ChildRoles":  k.childRoles,
+		"ClusterName": k.clusterName,
+		"Region":      k.region,
+		"Version":     k.k8sVersion,
+		"Tags":        k.buildTags(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to execute cluster template: %w", err)
@@ -371,10 +395,11 @@ metadata:
   region: {{ .Region }}
 nodeGroups:
 - name: {{ .NodeGroup }}
-{{- if .ChildAccount }}
+{{- with .ChildRoles }}
   iam:
-    instanceRoleARN: "{{ .ChildAccount }}role/credproducer-child/imgtest-eks-node"
-    instanceProfileARN: "{{ .ChildAccount }}instance-profile/imgtest-eks-node"
+    instanceRoleARN: {{ .NodeRoleARN | printf "%q" }}
+    instanceProfileARN: {{ .NodeProfileARN | printf "%q" }}
+  disablePodIMDS: true
 {{- end }}
   desiredCapacity: {{ .NodeCount }}
   amiFamily: {{ .AMIFamily }}
@@ -406,13 +431,9 @@ nodeGroups:
 		storageType = k.storage.Type
 	}
 
-	prefix, err := childiam.Account()
-	if err != nil {
-		return err
-	}
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
-		"ChildAccount": prefix,
+		"ChildRoles":   k.childRoles,
 		"ClusterName":  k.clusterName,
 		"Region":       k.region,
 		"NodeGroup":    k.nodeGroup,
@@ -480,6 +501,15 @@ func (k *driver) createPodIdentityAssociation(ctx context.Context) error {
 }
 
 func (k *driver) Setup(ctx context.Context) error {
+	// Before the setup timeout starts: another cluster may hold the role.
+	if k.childRoles != nil {
+		lease, err := acquireNodeRole(ctx, k.childRoles.NodeRoleARN)
+		if err != nil {
+			return err
+		}
+		k.nodeRole = lease
+	}
+
 	if k.timeouts.Setup > 0 {
 		// Validate: the setup timeout must leave room for test execution
 		// within the caller's deadline.
@@ -505,13 +535,6 @@ func (k *driver) Setup(ctx context.Context) error {
 		k.clusterName = uid
 	}
 
-	// eksctl creates its own IAM role for a policy-based pod association.
-	// Reject it before creating any infrastructure until a bounded role is supplied.
-	if prefix, err := childiam.Account(); err != nil {
-		return err
-	} else if prefix != "" && len(k.podIdentityAssociations) > 0 {
-		return errors.New("bounded EKS requires pre-provisioned pod identity roles")
-	}
 	if err := k.createKubeconfig(); err != nil {
 		return err
 	}
@@ -664,6 +687,14 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 
 	log := clog.FromContext(ctx)
 
+	// Setup failed before it chose a cluster, so there is nothing to delete.
+	if k.clusterName == "" {
+		k.nodeRole.release(true)
+		return nil
+	}
+	deleted := false
+	defer func() { k.nodeRole.release(deleted) }()
+
 	if v := os.Getenv("IMAGETEST_EKS_SKIP_TEARDOWN"); v == "true" {
 		log.Info("Skipping EKS teardown due to IMAGETEST_EKS_SKIP_TEARDOWN=true")
 		return nil
@@ -693,6 +724,7 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 		return errors.Join(errs...)
 	}
 
+	deleted = true
 	log.Infof("Deleted EKS cluster %s", k.clusterName)
 	return nil
 }
