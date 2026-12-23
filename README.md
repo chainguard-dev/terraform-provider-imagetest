@@ -96,8 +96,11 @@ An EKS run also needs the following, because it can't create them:
   `eks:DescribeAccessEntry` and `ec2:DescribeInstances` in every enabled region,
   `ec2:DescribeRegions`, and `iam:ListInstanceProfilesForRole` on the node role.
   A denied call fails the run.
-* The runner may call `eks:CreateAccessEntry`, and may pass the cluster role to
-  `eks.amazonaws.com` and the node role to `ec2.amazonaws.com`.
+* The runner may call `eks:CreateAccessEntry` on the test clusters and
+  `eks:TagResource` on their access entries, because eksctl tags the entry it
+  creates for the node role. Without either, the nodes launch but can't join.
+* The runner may pass the cluster role to `eks.amazonaws.com` and the node role to
+  `ec2.amazonaws.com`.
 * The node role has the permissions the VPC CNI needs. The driver sets up no
   separate role for it, and pods get no network without them.
 * The service-linked roles for EKS (`AWSServiceRoleForAmazonEKS`) and EC2 Auto

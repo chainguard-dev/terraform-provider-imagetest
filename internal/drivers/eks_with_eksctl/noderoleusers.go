@@ -58,8 +58,9 @@ type awsClients struct {
 // gets the profile as AWS_PROFILE. Its settings always apply, but its credentials
 // lose to access keys and to a web identity token in the environment. The
 // credentials of a profile passed to the SDK would win over both, and could be
-// for another account, so those two are passed explicitly. An AWS_PROFILE that
-// this process inherited is not used, because eksctl does not see it.
+// for another account, so those two are passed explicitly. A profile set here
+// replaces an AWS_PROFILE that this process inherited. Without one, eksctl and the
+// SDK both use the inherited AWS_PROFILE.
 func loadAWSConfig(ctx context.Context, region, profile string) (aws.Config, error) {
 	opts := []func(*config.LoadOptions) error{
 		config.WithRegion(region),

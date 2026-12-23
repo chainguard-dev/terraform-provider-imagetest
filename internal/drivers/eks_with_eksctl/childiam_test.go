@@ -474,20 +474,23 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 // TestAWSConfigMatchesEksctl checks that the check for other users of the node
 // role gets the credentials eksctl gets: AWS_PROFILE, which is how eksctl is
 // given the profile, loses to credentials in the environment but still supplies
-// the settings. An inherited AWS_PROFILE, which eksctl never sees, has no effect.
+// the settings. Setting aws_profile replaces an inherited AWS_PROFILE, which
+// otherwise applies to both.
 func TestAWSConfigMatchesEksctl(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		env  map[string]string
-		want aws.CredentialSource
-		key  string
+		name    string
+		profile string
+		env     map[string]string
+		want    aws.CredentialSource
+		key     string
 	}{
-		{name: "profile only", want: aws.CredentialSourceProfile, key: "profile"},
-		{name: "profile and a missing inherited profile", env: map[string]string{"AWS_PROFILE": "missing"}, want: aws.CredentialSourceProfile, key: "profile"},
-		{name: "access keys and profile", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env", "AWS_SESSION_TOKEN": "session"}, want: aws.CredentialSourceEnvVars, key: "env"},
-		{name: "access keys and a missing inherited profile", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env", "AWS_PROFILE": "missing"}, want: aws.CredentialSourceEnvVars, key: "env"},
-		{name: "web identity and profile", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
-		{name: "web identity and a missing inherited profile", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner", "AWS_PROFILE": "missing"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
+		{name: "only an inherited profile", env: map[string]string{"AWS_PROFILE": "other"}, want: aws.CredentialSourceProfile, key: "profile"},
+		{name: "profile only", profile: "other", want: aws.CredentialSourceProfile, key: "profile"},
+		{name: "profile and a missing inherited profile", profile: "other", env: map[string]string{"AWS_PROFILE": "missing"}, want: aws.CredentialSourceProfile, key: "profile"},
+		{name: "access keys and profile", profile: "other", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env", "AWS_SESSION_TOKEN": "session"}, want: aws.CredentialSourceEnvVars, key: "env"},
+		{name: "access keys and a missing inherited profile", profile: "other", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env", "AWS_PROFILE": "missing"}, want: aws.CredentialSourceEnvVars, key: "env"},
+		{name: "web identity and profile", profile: "other", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
+		{name: "web identity and a missing inherited profile", profile: "other", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner", "AWS_PROFILE": "missing"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "aws")
@@ -505,7 +508,7 @@ func TestAWSConfigMatchesEksctl(t *testing.T) {
 			t.Setenv("AWS_CONFIG_FILE", settings)
 			t.Setenv("AWS_USE_FIPS_ENDPOINT", "")
 
-			cfg, err := loadAWSConfig(t.Context(), "us-west-2", "other")
+			cfg, err := loadAWSConfig(t.Context(), "us-west-2", tc.profile)
 			if err != nil {
 				t.Fatal(err)
 			}
