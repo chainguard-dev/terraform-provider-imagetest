@@ -16,6 +16,7 @@ import (
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/docker"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/pod"
 	"github.com/charmbracelet/log"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -50,6 +51,14 @@ type driver struct {
 	kcli        kubernetes.Interface
 	kcfg        *rest.Config
 	nodeGroup   string
+
+	// childRoles are the pre-provisioned roles to use, or nil to let eksctl
+	// create them. nodeRole is held from Setup until the cluster is deleted.
+	childRoles *childiam.EKSRoles
+	nodeRole   *nodeRoleLease
+
+	// awsClients builds the clients that look for other users of the node role.
+	awsClients func(ctx context.Context) (*awsClients, error)
 
 	// run executes an eksctl command. Defaults to (*driver).eksctl; tests
 	// substitute it to exercise Teardown without eksctl or AWS.
@@ -157,10 +166,33 @@ func NewDriver(name string, opts Options) (drivers.Tester, error) {
 		k.registries = opts.Registries
 	}
 
+	// Reject unusable inputs here, not in Setup: the provider runs Teardown
+	// after a failed Setup, and that deletes the cluster named by
+	// IMAGETEST_EKS_CLUSTER.
+	roles, err := childiam.EKS()
+	if err != nil {
+		return nil, err
+	}
+	if roles != nil {
+		// eksctl creates an IAM role for each policy-based association.
+		if len(k.podIdentityAssociations) > 0 {
+			return nil, errors.New("pod identity associations are not supported with pre-provisioned EKS roles")
+		}
+		// An existing cluster may authenticate nodes through aws-auth, which
+		// can't name a role by an ARN with a path, or already use the node role.
+		if _, ok := os.LookupEnv("IMAGETEST_EKS_CLUSTER"); ok {
+			return nil, errors.New("IMAGETEST_EKS_CLUSTER is not supported with pre-provisioned EKS roles")
+		}
+		k.childRoles = roles
+	}
+
 	if _, err := exec.LookPath("eksctl"); err != nil {
 		return nil, fmt.Errorf("eksctl not found in $PATH: %w", err)
 	}
 	k.run = k.eksctl
+	k.awsClients = func(ctx context.Context) (*awsClients, error) {
+		return newAWSClients(ctx, k.region, k.awsProfile)
+	}
 
 	return k, nil
 }
@@ -236,16 +268,27 @@ func (k *driver) eksctl(ctx context.Context, args ...string) error {
 
 	cmd := exec.CommandContext(ctx, "eksctl", args...)
 	clog.FromContext(ctx).Infof("Running command: eksctl %s", strings.Join(args, " "))
-	cmd.Env = os.Environ() // Copy the environment
-	cmd.Env = append(cmd.Env, "KUBECONFIG="+k.kubeconfig)
-	if k.awsProfile != "" {
-		cmd.Env = append(cmd.Env, "AWS_PROFILE="+k.awsProfile)
-	}
+	cmd.Env = k.eksctlEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("eksctl %v: %v: %s", args, err, tail(out, maxEksctlErrOutput))
 	}
 	return nil
+}
+
+// eksctlEnv is this process's environment with the driver's settings, which win
+// because they come last.
+func (k *driver) eksctlEnv() []string {
+	env := append(os.Environ(), "KUBECONFIG="+k.kubeconfig)
+	if k.awsProfile != "" {
+		env = append(env, "AWS_PROFILE="+k.awsProfile)
+	}
+	if k.childRoles != nil {
+		// A cached session wins over credentials in the environment, so eksctl
+		// could use another account than the check for users of the node role.
+		env = append(env, "EKSCTL_ENABLE_CREDENTIAL_CACHE=")
+	}
+	return env
 }
 
 // tail returns at most limit trailing bytes of b, prefixed with a truncation
@@ -285,6 +328,13 @@ metadata:
 {{- range $key, $value := .Tags }}
     {{ $key | printf "%q" }}: {{ $value | printf "%q" }}
 {{- end }}
+{{- with .ChildRoles }}
+iam:
+  serviceRoleARN: {{ .ClusterRoleARN | printf "%q" }}
+accessConfig:
+  # Access entries only: aws-auth can't name a role by an ARN with a path.
+  authenticationMode: API
+{{- end }}
 vpc:
   nat:
     # Nodes live in public subnets, so a NAT gateway is dead weight.
@@ -301,6 +351,7 @@ cloudWatch:
 
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
+		"ChildRoles":  k.childRoles,
 		"ClusterName": k.clusterName,
 		"Region":      k.region,
 		"Version":     k.k8sVersion,
@@ -320,7 +371,7 @@ cloudWatch:
 		return fmt.Errorf("failed to close config file: %w", err)
 	}
 
-	if err := k.eksctl(ctx, "create", "cluster", "--config-file="+configFile.Name(), "--kubeconfig="+k.kubeconfig); err != nil {
+	if err := k.run(ctx, "create", "cluster", "--config-file="+configFile.Name(), "--kubeconfig="+k.kubeconfig); err != nil {
 		return fmt.Errorf("eksctl create cluster: %w", err)
 	}
 
@@ -361,6 +412,12 @@ metadata:
   region: {{ .Region }}
 nodeGroups:
 - name: {{ .NodeGroup }}
+{{- with .ChildRoles }}
+  iam:
+    instanceRoleARN: {{ .NodeRoleARN | printf "%q" }}
+    instanceProfileARN: {{ .NodeProfileARN | printf "%q" }}
+  disablePodIMDS: true
+{{- end }}
   desiredCapacity: {{ .NodeCount }}
   amiFamily: {{ .AMIFamily }}
 {{- if .AMI }}
@@ -393,6 +450,7 @@ nodeGroups:
 
 	var buf bytes.Buffer
 	err = tmpl.Execute(&buf, map[string]any{
+		"ChildRoles":   k.childRoles,
 		"ClusterName":  k.clusterName,
 		"Region":       k.region,
 		"NodeGroup":    k.nodeGroup,
@@ -418,7 +476,7 @@ nodeGroups:
 		return fmt.Errorf("failed to close config file: %w", err)
 	}
 
-	if err := k.eksctl(ctx, "create", "nodegroup", "--config-file="+configFile.Name()); err != nil {
+	if err := k.run(ctx, "create", "nodegroup", "--config-file="+configFile.Name()); err != nil {
 		return fmt.Errorf("eksctl create nodegroup: %w", err)
 	}
 
@@ -459,7 +517,25 @@ func (k *driver) createPodIdentityAssociation(ctx context.Context) error {
 	return nil
 }
 
+// checkNodeRoleUnused fails if anything but k's own cluster uses the node role.
+func (k *driver) checkNodeRoleUnused(ctx context.Context) error {
+	clients, err := k.awsClients(ctx)
+	if err != nil {
+		return err
+	}
+	return clients.checkNodeRoleUnused(ctx, k.childRoles, k.region, k.clusterName)
+}
+
 func (k *driver) Setup(ctx context.Context) error {
+	// Before the setup timeout starts: another cluster may hold the role.
+	if k.childRoles != nil {
+		lease, err := acquireNodeRole(ctx, k.childRoles.NodeRoleARN)
+		if err != nil {
+			return err
+		}
+		k.nodeRole = lease
+	}
+
 	if k.timeouts.Setup > 0 {
 		// Validate: the setup timeout must leave room for test execution
 		// within the caller's deadline.
@@ -475,6 +551,14 @@ func (k *driver) Setup(ctx context.Context) error {
 
 	log := clog.FromContext(ctx)
 	span := trace.SpanFromContext(ctx)
+
+	// The lease covers this process. Ask AWS about every other one, before
+	// there is a cluster name, so that Teardown has nothing to delete.
+	if k.childRoles != nil {
+		if err := k.checkNodeRoleUnused(ctx); err != nil {
+			return err
+		}
+	}
 
 	if n, ok := os.LookupEnv("IMAGETEST_EKS_CLUSTER"); ok {
 		log.Infof("Using cluster name from IMAGETEST_EKS_CLUSTER: %s", n)
@@ -503,6 +587,12 @@ func (k *driver) Setup(ctx context.Context) error {
 			return err
 		}
 		span.AddEvent("eks.cluster.created")
+	}
+
+	if k.childRoles != nil {
+		if err := k.checkNodeRoleUnused(ctx); err != nil {
+			return err
+		}
 	}
 
 	if err := k.createNodeGroup(ctx); err != nil {
@@ -637,6 +727,14 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 
 	log := clog.FromContext(ctx)
 
+	// Setup failed before it chose a cluster, so there is nothing to delete.
+	if k.clusterName == "" {
+		k.nodeRole.release(true)
+		return nil
+	}
+	deleted := false
+	defer func() { k.nodeRole.release(deleted) }()
+
 	if v := os.Getenv("IMAGETEST_EKS_SKIP_TEARDOWN"); v == "true" {
 		log.Info("Skipping EKS teardown due to IMAGETEST_EKS_SKIP_TEARDOWN=true")
 		return nil
@@ -666,8 +764,17 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 		return errors.Join(errs...)
 	}
 
+	deleted = true
 	log.Infof("Deleted EKS cluster %s", k.clusterName)
 	return nil
+}
+
+var _ drivers.Retainer = &driver{}
+
+// Retain implements drivers.Retainer. The cluster outlives this driver, so
+// anything waiting for its node role fails now instead of at its timeout.
+func (k *driver) Retain() {
+	k.nodeRole.release(k.clusterName == "")
 }
 
 // manualCleanup is the command sequence to remove the cluster by hand. It is
@@ -721,5 +828,8 @@ func (k *driver) buildTags() map[string]string {
 		"imagetest:cluster-name": k.clusterName,
 	}
 	maps.Copy(tags, k.tags)
+	if k.childRoles != nil {
+		tags[nodeRoleTag] = nodeRoleTagValue(k.childRoles.NodeRoleARN)
+	}
 	return tags
 }

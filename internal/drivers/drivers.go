@@ -36,6 +36,13 @@ type Diagnoser interface {
 	Diagnose(ctx context.Context, w io.Writer) error
 }
 
+// Retainer is optionally implemented by drivers that hold something other
+// drivers in this process wait for until Teardown. The provider calls it in
+// place of Teardown when it is told to keep the environment.
+type Retainer interface {
+	Retain()
+}
+
 // LocalFiler is optionally implemented by drivers that create files on the
 // host whose removal is part of Teardown, such as a kubeconfig. After the
 // teardown step, whether it ran or was skipped, the provider reports the

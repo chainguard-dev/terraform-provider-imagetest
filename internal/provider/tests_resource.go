@@ -773,11 +773,19 @@ func (c *capWriter) Write(p []byte) (int, error) {
 }
 
 func (t *TestsResource) maybeTeardown(ctx context.Context, d drivers.Tester, failed bool) diag.Diagnostic {
+	retain := func() {
+		if r, ok := d.(drivers.Retainer); ok {
+			r.Retain()
+		}
+	}
+
 	if v := os.Getenv("IMAGETEST_SKIP_TEARDOWN"); v != "" {
+		retain()
 		return diag.NewWarningDiagnostic("skipping teardown", "IMAGETEST_SKIP_TEARDOWN is set, skipping teardown")
 	}
 
 	if v := os.Getenv("IMAGETEST_SKIP_TEARDOWN_ON_FAILURE"); v != "" && failed {
+		retain()
 		return diag.NewWarningDiagnostic("skipping teardown", "IMAGETEST_SKIP_TEARDOWN_ON_FAILURE is set and test failed, skipping teardown")
 	}
 

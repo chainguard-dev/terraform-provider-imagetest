@@ -3,21 +3,23 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
+	ekswitheksctl "github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/eks_with_eksctl"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-func TestAccTestsResource_EKS(t *testing.T) {
-	nodeAMI := os.Getenv("IMAGETEST_EKS_NODE_AMI")
+const eksTestRepo = "ttl.sh/imagetest" // TODO: Don't push to ttl.sh
 
-	repo := "ttl.sh/imagetest" // TODO: Don't push to ttl.sh
-
-	tf := fmt.Sprintf(`
+// basicEKSConfig runs one pod on a cluster with the driver's defaults.
+func basicEKSConfig() string {
+	return fmt.Sprintf(`
 resource "imagetest_tests" "foo" {
   name   = "foo"
   driver = "eks_with_eksctl"
@@ -44,7 +46,54 @@ resource "imagetest_tests" "foo" {
   // Creating the cluster takes ~15m... 🐌
   timeout = "30m"
 }
-`, nodeAMI)
+`, os.Getenv("IMAGETEST_EKS_NODE_AMI"))
+}
+
+func testEKS(t *testing.T, configs ...string) {
+	t.Helper()
+	steps := make([]resource.TestStep, 0, len(configs))
+	for _, c := range configs {
+		steps = append(steps, resource.TestStep{Config: c})
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"imagetest": providerserver.NewProtocol6WithError(&ImageTestProvider{
+				repo: eksTestRepo,
+			}),
+		},
+		Steps: steps,
+	})
+}
+
+// TestAccTestsResource_PreProvisionedRoles is the live check of the mode: a
+// node joins with the supplied role and runs a pod, and nothing that uses the
+// role is left. A failed teardown is only a warning, so the test looks for
+// itself. Run it with credentials that may not create roles.
+func TestAccTestsResource_PreProvisionedRoles(t *testing.T) {
+	roles, err := childiam.EKS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roles == nil {
+		t.Skipf("%s is not set", childiam.AccountEnv)
+	}
+	t.Cleanup(func() {
+		if t.Skipped() {
+			return
+		}
+		if err := ekswitheksctl.CheckNodeRoleUnused(context.WithoutCancel(t.Context()), "us-west-2", "", roles); err != nil {
+			t.Errorf("after the test: %v", err)
+		}
+	})
+	testEKS(t, basicEKSConfig())
+}
+
+func TestAccTestsResource_EKS(t *testing.T) {
+	if _, ok := os.LookupEnv(childiam.AccountEnv); ok {
+		t.Skipf("%s is set, and it rejects pod identity associations", childiam.AccountEnv)
+	}
+	nodeAMI := os.Getenv("IMAGETEST_EKS_NODE_AMI")
 
 	// Test with storage configuration and custom tags
 	tfWithStorage := fmt.Sprintf(`
@@ -122,17 +171,5 @@ resource "imagetest_tests" "foo_with_pod_identity" {
 }
 `, nodeAMI)
 
-	resource.Test(t, resource.TestCase{
-		PreCheck: func() { testAccPreCheck(t) },
-		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
-			"imagetest": providerserver.NewProtocol6WithError(&ImageTestProvider{
-				repo: repo,
-			}),
-		},
-		Steps: []resource.TestStep{
-			{Config: tf},
-			{Config: tfWithStorage},
-			{Config: tfWithPodIdentityAssociation},
-		},
-	})
+	testEKS(t, basicEKSConfig(), tfWithStorage, tfWithPodIdentityAssociation)
 }
