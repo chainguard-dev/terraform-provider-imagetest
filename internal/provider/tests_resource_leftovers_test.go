@@ -97,9 +97,12 @@ func TestLeftoverFiles(t *testing.T) {
 // told to fail first.
 type removingDriver struct {
 	fakeTester
-	path string
-	fail bool
+	path     string
+	fail     bool
+	retained *bool
 }
+
+func (r removingDriver) Retain() { *r.retained = true }
 
 func (r removingDriver) Teardown(context.Context) error {
 	if r.fail {
@@ -155,10 +158,14 @@ func TestTeardownAndReport(t *testing.T) {
 			if err := os.WriteFile(path, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			dr := removingDriver{path: path, fail: tc.teardownFails}
+			retained := false
+			dr := removingDriver{path: path, fail: tc.teardownFails, retained: &retained}
 
 			td, left := (&TestsResource{}).teardownAndReport(t.Context(), dr, tc.failed)
 
+			if want := tc.wantTeardown && !tc.teardownFails; retained != want {
+				t.Errorf("driver retained=%t, want %t", retained, want)
+			}
 			if got := td != nil; got != tc.wantTeardown {
 				t.Errorf("teardown diagnostic present=%t, want %t (diag=%v)", got, tc.wantTeardown, td)
 			}

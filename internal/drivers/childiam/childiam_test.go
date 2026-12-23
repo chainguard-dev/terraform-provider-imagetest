@@ -2,6 +2,7 @@ package childiam
 
 import (
 	"maps"
+	"os"
 	"strings"
 	"testing"
 )
@@ -40,6 +41,14 @@ func TestEKS(t *testing.T) {
 			maps.Copy(env, tc.set)
 			for _, k := range tc.drop {
 				delete(env, k)
+			}
+			for _, k := range []string{AccountEnv, ClusterRoleEnv, NodeRoleEnv, NodeProfileEnv} {
+				if v, ok := os.LookupEnv(k); ok {
+					t.Setenv(k, v) // restores it after the test
+					if err := os.Unsetenv(k); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			for k, v := range env {
 				t.Setenv(k, v)

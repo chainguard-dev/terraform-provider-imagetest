@@ -57,6 +57,9 @@ type driver struct {
 	childRoles *childiam.EKSRoles
 	nodeRole   *nodeRoleLease
 
+	// awsClients builds the clients that look for other users of the node role.
+	awsClients func(ctx context.Context) (awsClients, error)
+
 	// run executes an eksctl command. Defaults to (*driver).eksctl; tests
 	// substitute it to exercise Teardown without eksctl or AWS.
 	run func(ctx context.Context, args ...string) error
@@ -187,6 +190,9 @@ func NewDriver(name string, opts Options) (drivers.Tester, error) {
 		return nil, fmt.Errorf("eksctl not found in $PATH: %w", err)
 	}
 	k.run = k.eksctl
+	k.awsClients = func(ctx context.Context) (awsClients, error) {
+		return newAWSClients(ctx, k.region, k.awsProfile)
+	}
 
 	return k, nil
 }
@@ -526,6 +532,14 @@ func (k *driver) Setup(ctx context.Context) error {
 	log := clog.FromContext(ctx)
 	span := trace.SpanFromContext(ctx)
 
+	// The lease covers this process. Ask AWS about every other one, before
+	// there is a cluster name, so that Teardown has nothing to delete.
+	if k.childRoles != nil {
+		if err := k.checkNodeRoleUnused(ctx); err != nil {
+			return err
+		}
+	}
+
 	if n, ok := os.LookupEnv("IMAGETEST_EKS_CLUSTER"); ok {
 		log.Infof("Using cluster name from IMAGETEST_EKS_CLUSTER: %s", n)
 		k.clusterName = n
@@ -553,6 +567,12 @@ func (k *driver) Setup(ctx context.Context) error {
 			return err
 		}
 		span.AddEvent("eks.cluster.created")
+	}
+
+	if k.childRoles != nil {
+		if err := k.checkNodeRoleUnused(ctx); err != nil {
+			return err
+		}
 	}
 
 	if err := k.createNodeGroup(ctx); err != nil {
@@ -729,6 +749,14 @@ func (k *driver) Teardown(ctx context.Context) (err error) {
 	return nil
 }
 
+var _ drivers.Retainer = &driver{}
+
+// Retain implements drivers.Retainer. The cluster outlives this driver, so
+// anything waiting for its node role fails now instead of at its timeout.
+func (k *driver) Retain() {
+	k.nodeRole.release(k.clusterName == "")
+}
+
 // manualCleanup is the command sequence to remove the cluster by hand. It is
 // the same order Teardown uses, since a plain `eksctl delete cluster` would
 // run into the very drain that Teardown avoids.
@@ -780,5 +808,8 @@ func (k *driver) buildTags() map[string]string {
 		"imagetest:cluster-name": k.clusterName,
 	}
 	maps.Copy(tags, k.tags)
+	if k.childRoles != nil {
+		tags[nodeRoleTag] = nodeRoleTagValue(k.childRoles.NodeRoleARN)
+	}
 	return tags
 }

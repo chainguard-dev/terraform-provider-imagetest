@@ -1,6 +1,7 @@
 package ec2
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -30,8 +31,11 @@ func TestNewDriverPreProvisionedRoles(t *testing.T) {
 		{name: "malformed account", account: "123456789012:role/*", cfg: withProfile, wantErr: childiam.AccountEnv},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.unset {
-				t.Setenv(childiam.AccountEnv, tc.account)
+			t.Setenv(childiam.AccountEnv, tc.account)
+			if tc.unset {
+				if err := os.Unsetenv(childiam.AccountEnv); err != nil {
+					t.Fatal(err)
+				}
 			}
 			d, err := NewDriver("", tc.cfg, nil, nil)
 			if tc.wantErr == "" {

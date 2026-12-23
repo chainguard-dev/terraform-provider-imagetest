@@ -9,8 +9,8 @@ import (
 // nodeRoleLease lets one live cluster at a time use a pre-provisioned node
 // role. eksctl registers the role as a node of the cluster, so credentials
 // taken from one cluster's node would also be accepted by any other cluster
-// that uses the role. The lease covers this process only: concurrent
-// processes need different roles.
+// that uses the role. The lease queues the clusters of this process.
+// checkNodeRoleUnused refuses a role that another process still uses.
 type nodeRoleLease struct {
 	slot chan struct{}
 	// leaked is closed when a cluster that uses the role outlives its driver.

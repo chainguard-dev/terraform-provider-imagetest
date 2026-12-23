@@ -67,6 +67,14 @@ func TestRejectedEKSRolesLeaveReusedClusterAlone(t *testing.T) {
 			t.Setenv("TMPDIR", t.TempDir())
 			t.Setenv("IMAGETEST_EKS_CLUSTER", "long-lived")
 			t.Setenv("IMAGETEST_EKS_SKIP_TEARDOWN", "")
+			for _, k := range []string{childiam.AccountEnv, childiam.ClusterRoleEnv, childiam.NodeRoleEnv, childiam.NodeProfileEnv} {
+				if v, ok := os.LookupEnv(k); ok {
+					t.Setenv(k, v) // restores it after the test
+					if err := os.Unsetenv(k); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
