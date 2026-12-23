@@ -288,13 +288,20 @@ func hasAccessEntry(ctx context.Context, client eksAPI, cluster *ekstypes.Cluste
 	return true, nil
 }
 
+// filterEscaper escapes the characters that are special in an EC2 filter value. An
+// IAM path can hold all of them.
+var filterEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`)
+
 // profileInstances returns the instances in a region that have one of the
 // profiles. A node can outlive its cluster, or belong to one without the tag.
 func profileInstances(ctx context.Context, client ec2API, profiles []string) ([]string, error) {
-	var ids []string
+	var ids, values []string
+	for _, p := range profiles {
+		values = append(values, filterEscaper.Replace(p))
+	}
 	instances := ec2.NewDescribeInstancesPaginator(client, &ec2.DescribeInstancesInput{
 		Filters: []ec2types.Filter{
-			{Name: aws.String("iam-instance-profile.arn"), Values: profiles},
+			{Name: aws.String("iam-instance-profile.arn"), Values: values},
 			{Name: aws.String("instance-state-name"), Values: []string{"pending", "running", "shutting-down", "stopping", "stopped"}},
 		},
 	})

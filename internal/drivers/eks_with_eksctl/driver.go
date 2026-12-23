@@ -268,16 +268,27 @@ func (k *driver) eksctl(ctx context.Context, args ...string) error {
 
 	cmd := exec.CommandContext(ctx, "eksctl", args...)
 	clog.FromContext(ctx).Infof("Running command: eksctl %s", strings.Join(args, " "))
-	cmd.Env = os.Environ() // Copy the environment
-	cmd.Env = append(cmd.Env, "KUBECONFIG="+k.kubeconfig)
-	if k.awsProfile != "" {
-		cmd.Env = append(cmd.Env, "AWS_PROFILE="+k.awsProfile)
-	}
+	cmd.Env = k.eksctlEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("eksctl %v: %v: %s", args, err, tail(out, maxEksctlErrOutput))
 	}
 	return nil
+}
+
+// eksctlEnv is this process's environment with the driver's settings, which win
+// because they come last.
+func (k *driver) eksctlEnv() []string {
+	env := append(os.Environ(), "KUBECONFIG="+k.kubeconfig)
+	if k.awsProfile != "" {
+		env = append(env, "AWS_PROFILE="+k.awsProfile)
+	}
+	if k.childRoles != nil {
+		// A cached session wins over credentials in the environment, so eksctl
+		// could use another account than the check for users of the node role.
+		env = append(env, "EKSCTL_ENABLE_CREDENTIAL_CACHE=")
+	}
+	return env
 }
 
 // tail returns at most limit trailing bytes of b, prefixed with a truncation

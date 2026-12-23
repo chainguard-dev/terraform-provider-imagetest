@@ -155,8 +155,10 @@ func (f fakeRegion) DescribeAccessEntry(_ context.Context, in *eks.DescribeAcces
 
 func (f fakeRegion) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	out := &ec2.DescribeInstancesOutput{}
+	unescape := strings.NewReplacer(`\\`, `\`, `\*`, `*`, `\?`, `?`)
 	for key, profile := range f.instances {
-		if id, ok := strings.CutPrefix(key, f.region+"/"); ok && slices.Contains(in.Filters[0].Values, profile) {
+		match := func(value string) bool { return unescape.Replace(value) == profile }
+		if id, ok := strings.CutPrefix(key, f.region+"/"); ok && slices.ContainsFunc(in.Filters[0].Values, match) {
 			out.Reservations = append(out.Reservations, ec2types.Reservation{Instances: []ec2types.Instance{{InstanceId: &id}}})
 		}
 	}
@@ -431,6 +433,18 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 		}
 	})
 
+	t.Run("an instance whose profile path has filter characters", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		profile := `arn:aws:iam::123456789012:instance-profile/a\*b?/node`
+		f.profiles = []string{profile}
+		f.instances["us-east-1/i-1"] = profile
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); err == nil || !strings.Contains(err.Error(), "instance i-1 in us-east-1") || len(*calls) != 0 {
+			t.Fatalf("Setup = %v after eksctl %q, want a refusal", err, *calls)
+		}
+	})
+
 	t.Run("the new cluster is not visible", func(t *testing.T) {
 		newProcess(t)
 		f := newFakeAWS()
@@ -569,5 +583,32 @@ mfa_serial = arn:aws:iam::123456789012:mfa/someone
 	}
 	if creds, err := cfg.Credentials.Retrieve(t.Context()); err != nil || creds.SessionToken != "session" {
 		t.Errorf("credentials = %q, %v, want the session from the environment", creds.AccessKeyID, err)
+	}
+}
+
+// TestEksctlCredentialCache checks that eksctl can't use a cached session in
+// place of the credentials the role check uses, and that other runs keep it.
+func TestEksctlCredentialCache(t *testing.T) {
+	const cache = "EKSCTL_ENABLE_CREDENTIAL_CACHE"
+	t.Setenv(cache, "1")
+	for _, tc := range []struct {
+		name  string
+		roles *childiam.EKSRoles
+		want  string
+	}{
+		{name: "pre-provisioned roles", roles: testRoles("node"), want: ""},
+		{name: "mode off", want: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := "unset"
+			for _, kv := range (&driver{childRoles: tc.roles}).eksctlEnv() {
+				if v, ok := strings.CutPrefix(kv, cache+"="); ok {
+					got = v // the last one wins
+				}
+			}
+			if got != tc.want {
+				t.Errorf("%s = %q, want %q", cache, got, tc.want)
+			}
+		})
 	}
 }

@@ -12,6 +12,8 @@ const (
 	clusterRole = "arn:aws:iam::123456789012:role/credproducer-child/cluster-0123456789abcdef"
 	nodeRole    = "arn:aws:iam::123456789012:role/credproducer-child/node-fedcba9876543210"
 	nodeProfile = "arn:aws:iam::123456789012:instance-profile/node-gen1"
+
+	punctuatedProfile = "arn:aws:iam::123456789012:instance-profile/team:ci/a!b/node-gen1"
 )
 
 func TestEKS(t *testing.T) {
@@ -25,6 +27,9 @@ func TestEKS(t *testing.T) {
 	}{
 		{name: "off", drop: []string{AccountEnv, ClusterRoleEnv, NodeRoleEnv, NodeProfileEnv}},
 		{name: "exact ARNs", want: &EKSRoles{ClusterRoleARN: clusterRole, NodeRoleARN: nodeRole, NodeProfileARN: nodeProfile}},
+		{name: "punctuation in the profile path", set: map[string]string{NodeProfileEnv: punctuatedProfile}, want: &EKSRoles{ClusterRoleARN: clusterRole, NodeRoleARN: nodeRole, NodeProfileARN: punctuatedProfile}},
+		{name: "space in the profile path", set: map[string]string{NodeProfileEnv: "arn:aws:iam::123456789012:instance-profile/team ci/node"}, wantErr: NodeProfileEnv},
+		{name: "punctuation in the profile name", set: map[string]string{NodeProfileEnv: "arn:aws:iam::123456789012:instance-profile/team/node:1"}, wantErr: NodeProfileEnv},
 		{name: "ARNs without the account", drop: []string{AccountEnv}, wantErr: ClusterRoleEnv},
 		{name: "malformed account", set: map[string]string{AccountEnv: "123"}, wantErr: AccountEnv},
 		{name: "missing cluster role", drop: []string{ClusterRoleEnv}, wantErr: ClusterRoleEnv},

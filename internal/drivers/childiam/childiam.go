@@ -12,13 +12,14 @@ import (
 // deployed values: role names carry a generated suffix, so they cannot be
 // derived from the account.
 const (
-	AccountEnv         = "IMAGETEST_CHILD_ROLE_ACCOUNT"
-	ClusterRoleEnv     = "IMAGETEST_EKS_CLUSTER_ROLE_ARN"
-	NodeRoleEnv        = "IMAGETEST_EKS_NODE_ROLE_ARN"
-	NodeProfileEnv     = "IMAGETEST_EKS_NODE_INSTANCE_PROFILE_ARN"
-	namePattern        = `[\w+=,.@-]+$`
-	rolePathPattern    = `role/credproducer-child/`
-	profilePathPattern = `instance-profile/([\w+=,.@-]+/)*`
+	AccountEnv      = "IMAGETEST_CHILD_ROLE_ACCOUNT"
+	ClusterRoleEnv  = "IMAGETEST_EKS_CLUSTER_ROLE_ARN"
+	NodeRoleEnv     = "IMAGETEST_EKS_NODE_ROLE_ARN"
+	NodeProfileEnv  = "IMAGETEST_EKS_NODE_INSTANCE_PROFILE_ARN"
+	namePattern     = `[\w+=,.@-]+$`
+	rolePathPattern = `role/credproducer-child/`
+	// IAM allows any printable ASCII character except a space in a path.
+	profilePathPattern = `instance-profile/([!-~]+/)?`
 )
 
 var accountRE = regexp.MustCompile("^[0-9]{12}$")

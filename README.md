@@ -85,7 +85,8 @@ the intended role. The EKS driver checks that the node profile holds the node ro
   cluster while it has no nodes.
 * A profile in `aws_profile` that needs an MFA code (`mfa_serial`) doesn't work,
   because nothing can ask for the code during a run. Put temporary session
-  credentials in the environment instead.
+  credentials in the environment instead. The driver turns off eksctl's credential
+  cache in this mode, so that eksctl can't use an older session.
 * Give tests that do not trust each other different node roles, even if they run
   one after another. Credentials taken from a node stay valid until they expire,
   which can be after the node is gone.
