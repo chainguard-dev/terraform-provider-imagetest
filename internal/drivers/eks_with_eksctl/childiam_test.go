@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -13,6 +15,8 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
 	ekstypes "github.com/aws/aws-sdk-go-v2/service/eks/types"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
 )
 
@@ -78,10 +82,13 @@ func TestPreProvisionedRoleConfigs(t *testing.T) {
 }
 
 // fakeAWS is one account. Clusters are region/name with their claim tag, and
-// instances are region/ID with their profile.
+// instances are region/ID with their profile. profiles are the ones that hold a
+// role besides its own.
 type fakeAWS struct {
 	clusters  map[string]string
 	instances map[string]string
+	profiles  []string
+	account   string
 	err       error
 	onCreate  func()
 }
@@ -89,6 +96,14 @@ type fakeAWS struct {
 type fakeRegion struct {
 	*fakeAWS
 	region string
+}
+
+func (f *fakeAWS) ListInstanceProfilesForRole(_ context.Context, in *iam.ListInstanceProfilesForRoleInput, _ ...func(*iam.Options)) (*iam.ListInstanceProfilesForRoleOutput, error) {
+	out := &iam.ListInstanceProfilesForRoleOutput{}
+	for _, arn := range append([]string{"arn:aws:iam::" + f.account + ":instance-profile/" + *in.RoleName}, f.profiles...) {
+		out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{Arn: &arn})
+	}
+	return out, nil
 }
 
 func (f fakeRegion) DescribeRegions(context.Context, *ec2.DescribeRegionsInput, ...func(*ec2.Options)) (*ec2.DescribeRegionsOutput, error) {
@@ -112,7 +127,7 @@ func (f fakeRegion) DescribeCluster(_ context.Context, in *eks.DescribeClusterIn
 func (f fakeRegion) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	out := &ec2.DescribeInstancesOutput{}
 	for key, profile := range f.instances {
-		if id, ok := strings.CutPrefix(key, f.region+"/"); ok && in.Filters[0].Values[0] == profile {
+		if id, ok := strings.CutPrefix(key, f.region+"/"); ok && slices.Contains(in.Filters[0].Values, profile) {
 			out.Reservations = append(out.Reservations, ec2types.Reservation{Instances: []ec2types.Instance{{InstanceId: &id}}})
 		}
 	}
@@ -134,11 +149,11 @@ func newProcess(t *testing.T) {
 func (f *fakeAWS) roleDriver(node string, deleteErr error) (*driver, *[]string) {
 	calls := &[]string{}
 	k := &driver{region: "us-west-2", nodeType: "m5.large", nodeCount: 1, childRoles: testRoles(node), tags: map[string]string{nodeRoleTag: "overridden"}}
-	k.awsClients = func(context.Context) (awsClients, error) {
-		return func(region string) (ec2API, eksAPI) {
+	k.awsClients = func(context.Context) (*awsClients, error) {
+		return &awsClients{iam: f, region: func(region string) (ec2API, eksAPI) {
 			r := fakeRegion{fakeAWS: f, region: region}
 			return r, r
-		}, nil
+		}}, nil
 	}
 	k.run = func(_ context.Context, args ...string) error {
 		call := args[0] + " " + args[1]
@@ -169,7 +184,7 @@ func (f *fakeAWS) roleDriver(node string, deleteErr error) (*driver, *[]string) 
 }
 
 func newFakeAWS() *fakeAWS {
-	return &fakeAWS{clusters: map[string]string{}, instances: map[string]string{}}
+	return &fakeAWS{clusters: map[string]string{}, instances: map[string]string{}, account: "123456789012"}
 }
 
 // TestNodeRoleIsNotShared checks that a second cluster in this process cannot
@@ -312,6 +327,40 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 		}
 	})
 
+	t.Run("a node with another profile for the role outlives its cluster", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.profiles = []string{"arn:aws:iam::123456789012:instance-profile/replaced"}
+		f.instances["us-east-1/i-leaked"] = f.profiles[0]
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); err == nil || !strings.Contains(err.Error(), "instance i-leaked in us-east-1") || len(*calls) != 0 {
+			t.Fatalf("Setup = %v after eksctl %q, want a refusal", err, *calls)
+		}
+	})
+
+	t.Run("the credentials are for another account", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.account = "210987654321"
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); err == nil || !strings.Contains(err.Error(), "does not hold node role") || len(*calls) != 0 {
+			t.Fatalf("Setup = %v after eksctl %q, want a refusal", err, *calls)
+		}
+	})
+
+	t.Run("the new cluster is not visible", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.onCreate = func() { clear(f.clusters) }
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); err == nil || !strings.Contains(err.Error(), "is not listed in us-west-2") {
+			t.Fatalf("Setup = %v, want a refusal", err)
+		}
+		if got := strings.Join(*calls, ", "); got != "create cluster" {
+			t.Fatalf("eksctl calls = %q, want no nodes", got)
+		}
+	})
+
 	t.Run("a claim made while the cluster is created", func(t *testing.T) {
 		newProcess(t)
 		f := newFakeAWS()
@@ -337,4 +386,43 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 			t.Fatalf("Setup = %v after eksctl %q, want the lookup error", err, *calls)
 		}
 	})
+}
+
+// TestAWSConfigMatchesEksctl checks that the check for other users of the node
+// role gets the credentials eksctl gets: AWS_PROFILE, which is how eksctl is
+// given the profile, loses to credentials in the environment.
+func TestAWSConfigMatchesEksctl(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want aws.CredentialSource
+	}{
+		{name: "profile only", want: aws.CredentialSourceProfile},
+		{name: "access keys and profile", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env"}, want: aws.CredentialSourceEnvVars},
+		{name: "web identity and profile", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "aws")
+			if err := os.WriteFile(file, []byte("[other]\naws_access_key_id = profile\naws_secret_access_key = profile\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+				t.Setenv(k, tc.env[k])
+			}
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", file)
+			t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+
+			cfg, err := loadAWSConfig(t.Context(), "us-west-2", "other")
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, ok := cfg.Credentials.(aws.CredentialProviderSource)
+			if !ok {
+				t.Fatalf("%T does not report its source", cfg.Credentials)
+			}
+			if got := provider.ProviderSources(); !slices.Contains(got, tc.want) {
+				t.Fatalf("credential sources = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

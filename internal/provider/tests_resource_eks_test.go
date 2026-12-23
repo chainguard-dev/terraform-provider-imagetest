@@ -3,11 +3,13 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
+	ekswitheksctl "github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/eks_with_eksctl"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -65,14 +67,25 @@ func testEKS(t *testing.T, configs ...string) {
 }
 
 // TestAccTestsResource_PreProvisionedRoles is the live check of the mode: a
-// node joins with the supplied role and runs a pod. Run it with credentials
-// that may not create roles.
+// node joins with the supplied role and runs a pod, and nothing that uses the
+// role is left. A failed teardown is only a warning, so the test looks for
+// itself. Run it with credentials that may not create roles.
 func TestAccTestsResource_PreProvisionedRoles(t *testing.T) {
-	if account, err := childiam.Account(); err != nil {
+	roles, err := childiam.EKS()
+	if err != nil {
 		t.Fatal(err)
-	} else if account == "" {
+	}
+	if roles == nil {
 		t.Skipf("%s is not set", childiam.AccountEnv)
 	}
+	t.Cleanup(func() {
+		if t.Skipped() {
+			return
+		}
+		if err := ekswitheksctl.CheckNodeRoleUnused(context.WithoutCancel(t.Context()), "us-west-2", "", roles); err != nil {
+			t.Errorf("after the test: %v", err)
+		}
+	})
 	testEKS(t, basicEKSConfig())
 }
 

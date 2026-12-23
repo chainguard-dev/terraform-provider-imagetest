@@ -58,7 +58,7 @@ type driver struct {
 	nodeRole   *nodeRoleLease
 
 	// awsClients builds the clients that look for other users of the node role.
-	awsClients func(ctx context.Context) (awsClients, error)
+	awsClients func(ctx context.Context) (*awsClients, error)
 
 	// run executes an eksctl command. Defaults to (*driver).eksctl; tests
 	// substitute it to exercise Teardown without eksctl or AWS.
@@ -190,7 +190,7 @@ func NewDriver(name string, opts Options) (drivers.Tester, error) {
 		return nil, fmt.Errorf("eksctl not found in $PATH: %w", err)
 	}
 	k.run = k.eksctl
-	k.awsClients = func(ctx context.Context) (awsClients, error) {
+	k.awsClients = func(ctx context.Context) (*awsClients, error) {
 		return newAWSClients(ctx, k.region, k.awsProfile)
 	}
 
@@ -504,6 +504,15 @@ func (k *driver) createPodIdentityAssociation(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// checkNodeRoleUnused fails if anything but k's own cluster uses the node role.
+func (k *driver) checkNodeRoleUnused(ctx context.Context) error {
+	clients, err := k.awsClients(ctx)
+	if err != nil {
+		return err
+	}
+	return clients.checkNodeRoleUnused(ctx, k.childRoles, k.region, k.clusterName)
 }
 
 func (k *driver) Setup(ctx context.Context) error {

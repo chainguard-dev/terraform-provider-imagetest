@@ -63,8 +63,8 @@ values that were deployed. Leave them all unset for existing installations.
 | `IMAGETEST_EKS_NODE_INSTANCE_PROFILE_ARN` | The instance profile that holds the node role. |
 
 The variables only choose which roles are requested. Enforce the limits in the
-runner's IAM policy, and check there or at deployment that each profile holds
-the intended role.
+runner's IAM policy, and check there or at deployment that an EC2 profile holds
+the intended role. The EKS driver checks that the node profile holds the node role.
 
 * Only the commercial `aws` partition is supported.
 * The EC2 driver creates no IAM resources. It requires `instance_profile_name`
@@ -77,7 +77,7 @@ the intended role.
   a time may use it. Within one provider process, clusters that share a node role
   run one after another. Across processes, the driver tags each cluster with the
   role it uses, and refuses a role while any cluster with that tag, or any
-  instance with the node profile, exists in an enabled region. After a failed or
+  instance whose profile holds the role, exists in an enabled region. After a failed or
   skipped teardown, delete the old cluster before the next run.
 * Give tests that do not trust each other different node roles, even if they run
   one after another. Credentials taken from a node stay valid until they expire,
@@ -86,17 +86,19 @@ the intended role.
 An EKS run also needs the following, because it can't create them:
 
 * The runner may call `eks:ListClusters`, `eks:DescribeCluster` and
-  `ec2:DescribeInstances` in every enabled region, and `ec2:DescribeRegions`. A
-  denied call fails the run.
+  `ec2:DescribeInstances` in every enabled region, `ec2:DescribeRegions`, and
+  `iam:ListInstanceProfilesForRole` on the node role. A denied call fails the run.
 * The runner may call `eks:CreateAccessEntry`, and may pass the cluster role to
   `eks.amazonaws.com` and the node role to `ec2.amazonaws.com`.
 * The node role has the permissions the VPC CNI needs. The driver sets up no
   separate role for it, and pods get no network without them.
-* The EKS service-linked role exists, if the runner may not create it.
+* The service-linked roles for EKS (`AWSServiceRoleForAmazonEKS`) and EC2 Auto
+  Scaling (`AWSServiceRoleForAutoScaling`) exist, if the runner may not create
+  them. AWS otherwise creates each on first use, so a new account has neither.
 
 Before using the mode, check it with the runner's own credentials. This creates
-a cluster, waits for a node to join with the supplied role, runs a pod on it and
-deletes the cluster:
+a cluster, waits for a node to join with the supplied role, runs a pod on it,
+deletes the cluster and checks that nothing using the role is left:
 
 ```
 IMAGETEST_ENTRYPOINT_REF=$(KO_DOCKER_REPO=ttl.sh/imagetest ko build ./cmd/entrypoint) \
