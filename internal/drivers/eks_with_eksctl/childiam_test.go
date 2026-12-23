@@ -83,8 +83,12 @@ func TestPreProvisionedRoleConfigs(t *testing.T) {
 
 // fakeAWS is one account. Clusters are region/name with their claim tag, and
 // instances are region/ID with their profile. profiles are the ones that hold a
-// role besides its own.
+// role besides its own. entries are region/name with the role that has an access
+// entry, and others describe clusters that are not active with the API mode.
 type fakeAWS struct {
+	entries   map[string]string
+	others    map[string]ekstypes.Cluster
+	entryErr  error
 	clusters  map[string]string
 	instances map[string]string
 	profiles  []string
@@ -121,7 +125,26 @@ func (f fakeRegion) ListClusters(context.Context, *eks.ListClustersInput, ...fun
 }
 
 func (f fakeRegion) DescribeCluster(_ context.Context, in *eks.DescribeClusterInput, _ ...func(*eks.Options)) (*eks.DescribeClusterOutput, error) {
-	return &eks.DescribeClusterOutput{Cluster: &ekstypes.Cluster{Tags: map[string]string{nodeRoleTag: f.clusters[f.region+"/"+*in.Name]}}}, nil
+	c, ok := f.others[f.region+"/"+*in.Name]
+	if !ok {
+		c = ekstypes.Cluster{Status: ekstypes.ClusterStatusActive, AccessConfig: &ekstypes.AccessConfigResponse{AuthenticationMode: ekstypes.AuthenticationModeApi}}
+	}
+	c.Tags = map[string]string{nodeRoleTag: f.clusters[f.region+"/"+*in.Name]}
+	return &eks.DescribeClusterOutput{Cluster: &c}, nil
+}
+
+func (f fakeRegion) DescribeAccessEntry(_ context.Context, in *eks.DescribeAccessEntryInput, _ ...func(*eks.Options)) (*eks.DescribeAccessEntryOutput, error) {
+	key := f.region + "/" + *in.ClusterName
+	if f.entryErr != nil {
+		return nil, f.entryErr
+	}
+	if _, ok := f.others[key]; ok {
+		return nil, &ekstypes.InvalidRequestException{Message: aws.String("the cluster does not support access entries")}
+	}
+	if role, ok := f.entries[key]; !ok || role != *in.PrincipalArn {
+		return nil, &ekstypes.ResourceNotFoundException{}
+	}
+	return &eks.DescribeAccessEntryOutput{AccessEntry: &ekstypes.AccessEntry{PrincipalArn: in.PrincipalArn}}, nil
 }
 
 func (f fakeRegion) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
@@ -338,6 +361,50 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 		}
 	})
 
+	t.Run("a cluster without the tag or nodes admits the role", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.clusters["us-east-1/untagged"] = ""
+		f.entries = map[string]string{"us-east-1/untagged": roles.NodeRoleARN}
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); err == nil || !strings.Contains(err.Error(), "cluster untagged in us-east-1") || len(*calls) != 0 {
+			t.Fatalf("Setup = %v after eksctl %q, want a refusal", err, *calls)
+		}
+		other, _ := f.roleDriver("other", nil)
+		if err := other.Setup(t.Context()); !errors.Is(err, errNodes) {
+			t.Fatalf("Setup with another role = %v, want it to proceed", err)
+		}
+	})
+
+	t.Run("clusters without access entries do not block", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.others = map[string]ekstypes.Cluster{
+			"us-east-1/aws-auth": {Status: ekstypes.ClusterStatusActive, AccessConfig: &ekstypes.AccessConfigResponse{AuthenticationMode: ekstypes.AuthenticationModeConfigMap}},
+			"us-east-1/pending":  {Status: ekstypes.ClusterStatusPending},
+			"us-east-1/creating": {Status: ekstypes.ClusterStatusCreating},
+			"us-east-1/failed":   {Status: ekstypes.ClusterStatusFailed},
+		}
+		for key := range f.others {
+			f.clusters[key] = ""
+		}
+		k, _ := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); !errors.Is(err, errNodes) {
+			t.Fatalf("Setup = %v, want it to proceed", err)
+		}
+	})
+
+	t.Run("an access entry cannot be read", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.clusters["us-east-1/untagged"] = ""
+		f.entryErr = errors.New("AccessDenied")
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); !errors.Is(err, f.entryErr) || len(*calls) != 0 {
+			t.Fatalf("Setup = %v after eksctl %q, want the lookup error", err, *calls)
+		}
+	})
+
 	t.Run("the credentials are for another account", func(t *testing.T) {
 		newProcess(t)
 		f := newFakeAWS()
@@ -390,16 +457,21 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 
 // TestAWSConfigMatchesEksctl checks that the check for other users of the node
 // role gets the credentials eksctl gets: AWS_PROFILE, which is how eksctl is
-// given the profile, loses to credentials in the environment.
+// given the profile, loses to credentials in the environment but still supplies
+// the settings. An inherited AWS_PROFILE, which eksctl never sees, has no effect.
 func TestAWSConfigMatchesEksctl(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		env  map[string]string
 		want aws.CredentialSource
+		key  string
 	}{
-		{name: "profile only", want: aws.CredentialSourceProfile},
-		{name: "access keys and profile", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env"}, want: aws.CredentialSourceEnvVars},
+		{name: "profile only", want: aws.CredentialSourceProfile, key: "profile"},
+		{name: "profile and a missing inherited profile", env: map[string]string{"AWS_PROFILE": "missing"}, want: aws.CredentialSourceProfile, key: "profile"},
+		{name: "access keys and profile", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env", "AWS_SESSION_TOKEN": "session"}, want: aws.CredentialSourceEnvVars, key: "env"},
+		{name: "access keys and a missing inherited profile", env: map[string]string{"AWS_ACCESS_KEY_ID": "env", "AWS_SECRET_ACCESS_KEY": "env", "AWS_PROFILE": "missing"}, want: aws.CredentialSourceEnvVars, key: "env"},
 		{name: "web identity and profile", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
+		{name: "web identity and a missing inherited profile", env: map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "token", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/runner", "AWS_PROFILE": "missing"}, want: aws.CredentialSourceEnvVarsSTSWebIDToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "aws")
@@ -410,7 +482,12 @@ func TestAWSConfigMatchesEksctl(t *testing.T) {
 				t.Setenv(k, tc.env[k])
 			}
 			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", file)
-			t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+			settings := filepath.Join(t.TempDir(), "config")
+			if err := os.WriteFile(settings, []byte("[profile other]\nuse_fips_endpoint = true\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_CONFIG_FILE", settings)
+			t.Setenv("AWS_USE_FIPS_ENDPOINT", "")
 
 			cfg, err := loadAWSConfig(t.Context(), "us-west-2", "other")
 			if err != nil {
@@ -422,6 +499,19 @@ func TestAWSConfigMatchesEksctl(t *testing.T) {
 			}
 			if got := provider.ProviderSources(); !slices.Contains(got, tc.want) {
 				t.Fatalf("credential sources = %v, want %v", got, tc.want)
+			}
+			if got := eks.NewFromConfig(cfg).Options().EndpointOptions.UseFIPSEndpoint; got != aws.FIPSEndpointStateEnabled {
+				t.Errorf("FIPS endpoint state = %v, want the profile's setting", got)
+			}
+			if tc.key == "" {
+				return // the token exchange needs AWS
+			}
+			creds, err := cfg.Credentials.Retrieve(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if creds.AccessKeyID != tc.key || creds.SessionToken != tc.env["AWS_SESSION_TOKEN"] {
+				t.Errorf("access key %q with session token %q, want key %q and token %q", creds.AccessKeyID, creds.SessionToken, tc.key, tc.env["AWS_SESSION_TOKEN"])
 			}
 		})
 	}

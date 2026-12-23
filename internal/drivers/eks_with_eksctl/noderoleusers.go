@@ -13,11 +13,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
 	ekstypes "github.com/aws/aws-sdk-go-v2/service/eks/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/childiam"
 )
 
@@ -41,6 +44,7 @@ type ec2API interface {
 type eksAPI interface {
 	eks.ListClustersAPIClient
 	DescribeCluster(context.Context, *eks.DescribeClusterInput, ...func(*eks.Options)) (*eks.DescribeClusterOutput, error)
+	DescribeAccessEntry(context.Context, *eks.DescribeAccessEntryInput, ...func(*eks.Options)) (*eks.DescribeAccessEntryOutput, error)
 }
 
 // awsClients are the clients for one account. IAM is global, the others are
@@ -50,10 +54,12 @@ type awsClients struct {
 	region func(region string) (ec2API, eksAPI)
 }
 
-// loadAWSConfig resolves the credentials eksctl resolves. eksctl gets the
-// profile as AWS_PROFILE, which loses to access keys and to a web identity token
-// in the environment. A profile passed to the SDK would win over both, and could
-// be for another account.
+// loadAWSConfig resolves the settings and credentials eksctl resolves. eksctl
+// gets the profile as AWS_PROFILE. Its settings always apply, but its credentials
+// lose to access keys and to a web identity token in the environment. The
+// credentials of a profile passed to the SDK would win over both, and could be
+// for another account, so those two are passed explicitly. An AWS_PROFILE that
+// this process inherited is not used, because eksctl does not see it.
 func loadAWSConfig(ctx context.Context, region, profile string) (aws.Config, error) {
 	opts := []func(*config.LoadOptions) error{
 		config.WithRegion(region),
@@ -68,12 +74,35 @@ func loadAWSConfig(ctx context.Context, region, profile string) (aws.Config, err
 	if err != nil {
 		return aws.Config{}, fmt.Errorf("reading AWS environment: %w", err)
 	}
-	if profile != "" && !env.Credentials.HasKeys() && env.WebIdentityTokenFilePath == "" {
+	webIdentity := false
+	if profile != "" {
 		opts = append(opts, config.WithSharedConfigProfile(profile))
+		switch {
+		case env.Credentials.HasKeys():
+			opts = append(opts, config.WithCredentialsProvider(credentials.StaticCredentialsProvider{
+				Value:  env.Credentials,
+				Source: []aws.CredentialSource{aws.CredentialSourceEnvVars},
+			}))
+		case env.WebIdentityTokenFilePath != "":
+			if env.RoleARN == "" {
+				return aws.Config{}, errors.New("AWS_WEB_IDENTITY_TOKEN_FILE is set without AWS_ROLE_ARN")
+			}
+			webIdentity = true
+			// The token is exchanged below, in a call that is not signed.
+			opts = append(opts, config.WithCredentialsProvider(aws.AnonymousCredentials{}))
+		}
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return aws.Config{}, fmt.Errorf("loading AWS configuration: %w", err)
+	}
+	if webIdentity {
+		cfg.Credentials = aws.NewCredentialsCache(stscreds.NewWebIdentityRoleProvider(
+			sts.NewFromConfig(cfg), env.RoleARN, stscreds.IdentityTokenFile(env.WebIdentityTokenFilePath),
+			func(o *stscreds.WebIdentityRoleOptions) {
+				o.RoleSessionName = env.RoleSessionName
+				o.CredentialSources = []aws.CredentialSource{aws.CredentialSourceEnvVarsSTSWebIDToken}
+			}))
 	}
 	return cfg, nil
 }
@@ -102,8 +131,8 @@ func CheckNodeRoleUnused(ctx context.Context, region, profile string, roles *chi
 	return clients.checkNodeRoleUnused(ctx, roles, region, "")
 }
 
-// checkNodeRoleUnused fails if a cluster other than own claims the node role, or
-// an instance could hold its credentials. A role is global, so it looks in every
+// checkNodeRoleUnused fails if a cluster other than own uses the node role, or an
+// instance could hold its credentials. A role is global, so it looks in every
 // region the account has enabled. It fails if it cannot look.
 //
 // Setup calls it before it creates the cluster and again before it creates the
@@ -182,7 +211,9 @@ func nodeRoleProfiles(ctx context.Context, client iam.ListInstanceProfilesForRol
 	return arns, nil
 }
 
-// nodeRoleClusters returns the clusters in a region that claim the node role.
+// nodeRoleClusters returns the clusters in a region that claim the node role with
+// the tag, or that have an access entry for it. The entry finds a cluster made
+// without the tag, even while it has no nodes.
 func nodeRoleClusters(ctx context.Context, client eksAPI, roles *childiam.EKSRoles) ([]string, error) {
 	var names []string
 	claim := nodeRoleTagValue(roles.NodeRoleARN)
@@ -200,12 +231,42 @@ func nodeRoleClusters(ctx context.Context, client eksAPI, roles *childiam.EKSRol
 			if err != nil {
 				return nil, fmt.Errorf("describing cluster %s: %w", name, err)
 			}
-			if out.Cluster != nil && out.Cluster.Tags[nodeRoleTag] == claim {
+			if out.Cluster == nil {
+				return nil, fmt.Errorf("describing cluster %s: empty response", name)
+			}
+			used := out.Cluster.Tags[nodeRoleTag] == claim
+			if !used {
+				if used, err = hasAccessEntry(ctx, client, out.Cluster, name, roles.NodeRoleARN); err != nil {
+					return nil, err
+				}
+			}
+			if used {
 				names = append(names, name)
 			}
 		}
 	}
 	return names, nil
+}
+
+// hasAccessEntry reports whether a cluster admits the role through an access
+// entry. A cluster that never became active, or that uses only aws-auth, has no
+// entries and rejects the call.
+func hasAccessEntry(ctx context.Context, client eksAPI, cluster *ekstypes.Cluster, name, role string) (bool, error) {
+	switch cluster.Status {
+	case ekstypes.ClusterStatusPending, ekstypes.ClusterStatusCreating, ekstypes.ClusterStatusFailed:
+		return false, nil
+	}
+	if cluster.AccessConfig != nil && cluster.AccessConfig.AuthenticationMode == ekstypes.AuthenticationModeConfigMap {
+		return false, nil
+	}
+	_, err := client.DescribeAccessEntry(ctx, &eks.DescribeAccessEntryInput{ClusterName: aws.String(name), PrincipalArn: aws.String(role)})
+	if _, none := errors.AsType[*ekstypes.ResourceNotFoundException](err); none {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the access entry for the node role in cluster %s: %w", name, err)
+	}
+	return true, nil
 }
 
 // profileInstances returns the instances in a region that have one of the

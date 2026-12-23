@@ -1219,7 +1219,7 @@ var driverResourceSchemaEC2 = schema.SingleNestedAttribute{
 			Optional:    true,
 		},
 		"instance_profile_name": schema.StringAttribute{
-			Description: "IAM instance profile name. If not specified, one is created with ECR read-only permissions. ECR images are pulled with this profile, so a custom profile needs ECR read access, and cross-account repositories must allow it.",
+			Description: "IAM instance profile name. If not specified, one is created with ECR read-only permissions. If IMAGETEST_CHILD_ROLE_ACCOUNT is set, none is created, and launching an instance requires the name of an existing profile. ECR images are pulled with this profile, so a custom profile needs ECR read access, and cross-account repositories must allow it.",
 			Optional:    true,
 		},
 		"subnet_cidr": schema.StringAttribute{

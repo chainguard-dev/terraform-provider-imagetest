@@ -76,18 +76,20 @@ the intended role. The EKS driver checks that the node profile holds the node ro
 * A node role identifies a node to every cluster that uses it, so one cluster at
   a time may use it. Within one provider process, clusters that share a node role
   run one after another. Across processes, the driver tags each cluster with the
-  role it uses, and refuses a role while any cluster with that tag, or any
-  instance whose profile holds the role, exists in an enabled region. After a failed or
-  skipped teardown, delete the old cluster before the next run.
+  role it uses. It refuses a role while an enabled region has a cluster with that
+  tag, a cluster with an access entry for the role, or an instance whose profile
+  holds the role. After a failed or skipped teardown, delete the old cluster
+  before the next run.
 * Give tests that do not trust each other different node roles, even if they run
   one after another. Credentials taken from a node stay valid until they expire,
   which can be after the node is gone.
 
 An EKS run also needs the following, because it can't create them:
 
-* The runner may call `eks:ListClusters`, `eks:DescribeCluster` and
-  `ec2:DescribeInstances` in every enabled region, `ec2:DescribeRegions`, and
-  `iam:ListInstanceProfilesForRole` on the node role. A denied call fails the run.
+* The runner may call `eks:ListClusters`, `eks:DescribeCluster`,
+  `eks:DescribeAccessEntry` and `ec2:DescribeInstances` in every enabled region,
+  `ec2:DescribeRegions`, and `iam:ListInstanceProfilesForRole` on the node role.
+  A denied call fails the run.
 * The runner may call `eks:CreateAccessEntry`, and may pass the cluster role to
   `eks.amazonaws.com` and the node role to `ec2.amazonaws.com`.
 * The node role has the permissions the VPC CNI needs. The driver sets up no
