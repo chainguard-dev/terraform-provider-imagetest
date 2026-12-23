@@ -192,9 +192,13 @@ func (c *awsClients) checkNodeRoleUnused(ctx context.Context, roles *childiam.EK
 // than one can, and an instance with any of them has the role's credentials. The
 // configured profile must be one of them. That also fails credentials for an
 // account other than the one the roles are in, because the ARNs name it.
+//
+// IAM looks a role up by name, without its path, so the role in the
+// configured profile is compared with the configured ARN.
 func nodeRoleProfiles(ctx context.Context, client iam.ListInstanceProfilesForRoleAPIClient, roles *childiam.EKSRoles) ([]string, error) {
 	name := roles.NodeRoleARN[strings.LastIndex(roles.NodeRoleARN, "/")+1:]
-	var arns []string
+	var arns, held []string
+	found := false
 	profiles := iam.NewListInstanceProfilesForRolePaginator(client, &iam.ListInstanceProfilesForRoleInput{RoleName: aws.String(name)})
 	for profiles.HasMorePages() {
 		page, err := profiles.NextPage(ctx)
@@ -202,11 +206,22 @@ func nodeRoleProfiles(ctx context.Context, client iam.ListInstanceProfilesForRol
 			return nil, fmt.Errorf("listing instance profiles of node role %s: %w", roles.NodeRoleARN, err)
 		}
 		for _, p := range page.InstanceProfiles {
-			arns = append(arns, aws.ToString(p.Arn))
+			arn := aws.ToString(p.Arn)
+			arns = append(arns, arn)
+			if arn != roles.NodeProfileARN {
+				continue
+			}
+			found = true
+			for _, r := range p.Roles {
+				held = append(held, aws.ToString(r.Arn))
+			}
 		}
 	}
-	if !slices.Contains(arns, roles.NodeProfileARN) {
+	if !found {
 		return nil, fmt.Errorf("instance profile %s does not hold node role %s in the account of the AWS credentials", roles.NodeProfileARN, roles.NodeRoleARN)
+	}
+	if !slices.Contains(held, roles.NodeRoleARN) {
+		return nil, fmt.Errorf("instance profile %s holds role %s, not node role %s", roles.NodeProfileARN, strings.Join(held, ", "), roles.NodeRoleARN)
 	}
 	return arns, nil
 }

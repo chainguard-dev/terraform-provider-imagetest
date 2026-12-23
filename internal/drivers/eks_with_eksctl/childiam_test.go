@@ -83,8 +83,9 @@ func TestPreProvisionedRoleConfigs(t *testing.T) {
 
 // fakeAWS is one account. Clusters are region/name with their claim tag, and
 // instances are region/ID with their profile. profiles are the ones that hold a
-// role besides its own. entries are region/name with the role that has an access
-// entry, and others describe clusters that are not active with the API mode.
+// role besides its own, and heldRole is the role they hold if it isn't the usual
+// one. entries are region/name with the role that has an access entry, and others
+// describe clusters that are not active with the API mode.
 type fakeAWS struct {
 	entries   map[string]string
 	others    map[string]ekstypes.Cluster
@@ -92,6 +93,7 @@ type fakeAWS struct {
 	clusters  map[string]string
 	instances map[string]string
 	profiles  []string
+	heldRole  string
 	account   string
 	err       error
 	onCreate  func()
@@ -104,8 +106,12 @@ type fakeRegion struct {
 
 func (f *fakeAWS) ListInstanceProfilesForRole(_ context.Context, in *iam.ListInstanceProfilesForRoleInput, _ ...func(*iam.Options)) (*iam.ListInstanceProfilesForRoleOutput, error) {
 	out := &iam.ListInstanceProfilesForRoleOutput{}
+	held := "arn:aws:iam::" + f.account + ":role/credproducer-child/" + *in.RoleName
+	if f.heldRole != "" {
+		held = f.heldRole
+	}
 	for _, arn := range append([]string{"arn:aws:iam::" + f.account + ":instance-profile/" + *in.RoleName}, f.profiles...) {
-		out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{Arn: &arn})
+		out.InstanceProfiles = append(out.InstanceProfiles, iamtypes.InstanceProfile{Arn: &arn, Roles: []iamtypes.Role{{Arn: &held}}})
 	}
 	return out, nil
 }
@@ -415,6 +421,16 @@ func TestNodeRoleUsedByAnotherProcess(t *testing.T) {
 		}
 	})
 
+	t.Run("the profile holds a role with the same name and another path", func(t *testing.T) {
+		newProcess(t)
+		f := newFakeAWS()
+		f.heldRole = "arn:aws:iam::123456789012:role/legacy/node"
+		k, calls := f.roleDriver("node", nil)
+		if err := k.Setup(t.Context()); err == nil || !strings.Contains(err.Error(), "holds role "+f.heldRole) || len(*calls) != 0 {
+			t.Fatalf("Setup = %v after eksctl %q, want a refusal", err, *calls)
+		}
+	})
+
 	t.Run("the new cluster is not visible", func(t *testing.T) {
 		newProcess(t)
 		f := newFakeAWS()
@@ -514,5 +530,41 @@ func TestAWSConfigMatchesEksctl(t *testing.T) {
 				t.Errorf("access key %q with session token %q, want key %q and token %q", creds.AccessKeyID, creds.SessionToken, tc.key, tc.env["AWS_SESSION_TOKEN"])
 			}
 		})
+	}
+}
+
+// TestAWSConfigWithMFAProfile checks what the README says about a profile that
+// needs an MFA code: it fails, unless the environment supplies the credentials.
+func TestAWSConfigWithMFAProfile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(file, []byte(`[profile base]
+aws_access_key_id = base
+aws_secret_access_key = base
+[profile mfa]
+role_arn = arn:aws:iam::123456789012:role/runner
+source_profile = base
+mfa_serial = arn:aws:iam::123456789012:mfa/someone
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_SESSION_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AWS_CONFIG_FILE", file)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+
+	if _, err := loadAWSConfig(t.Context(), "us-west-2", "mfa"); err == nil || !strings.Contains(err.Error(), "MFA") {
+		t.Errorf("loadAWSConfig = %v, want an MFA error", err)
+	}
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "env")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "env")
+	t.Setenv("AWS_SESSION_TOKEN", "session")
+	cfg, err := loadAWSConfig(t.Context(), "us-west-2", "mfa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds, err := cfg.Credentials.Retrieve(t.Context()); err != nil || creds.SessionToken != "session" {
+		t.Errorf("credentials = %q, %v, want the session from the environment", creds.AccessKeyID, err)
 	}
 }

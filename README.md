@@ -83,6 +83,9 @@ the intended role. The EKS driver checks that the node profile holds the node ro
 * Don't map a supplied node role in the `aws-auth` ConfigMap of any cluster. The
   driver can't read that ConfigMap in other clusters, so it doesn't notice such a
   cluster while it has no nodes.
+* A profile in `aws_profile` that needs an MFA code (`mfa_serial`) doesn't work,
+  because nothing can ask for the code during a run. Put temporary session
+  credentials in the environment instead.
 * Give tests that do not trust each other different node roles, even if they run
   one after another. Credentials taken from a node stay valid until they expire,
   which can be after the node is gone.
