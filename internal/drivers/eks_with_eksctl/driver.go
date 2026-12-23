@@ -179,7 +179,7 @@ func NewDriver(name string, opts Options) (drivers.Tester, error) {
 			return nil, errors.New("pod identity associations are not supported with pre-provisioned EKS roles")
 		}
 		// An existing cluster may authenticate nodes through aws-auth, which
-		// does not accept a role with a path, or already use the node role.
+		// can't name a role by an ARN with a path, or already use the node role.
 		if _, ok := os.LookupEnv("IMAGETEST_EKS_CLUSTER"); ok {
 			return nil, errors.New("IMAGETEST_EKS_CLUSTER is not supported with pre-provisioned EKS roles")
 		}
@@ -321,7 +321,7 @@ metadata:
 iam:
   serviceRoleARN: {{ .ClusterRoleARN | printf "%q" }}
 accessConfig:
-  # Access entries only: aws-auth does not accept a role with a path.
+  # Access entries only: aws-auth can't name a role by an ARN with a path.
   authenticationMode: API
 {{- end }}
 vpc:

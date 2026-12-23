@@ -251,6 +251,9 @@ func nodeRoleClusters(ctx context.Context, client eksAPI, roles *childiam.EKSRol
 // hasAccessEntry reports whether a cluster admits the role through an access
 // entry. A cluster that never became active, or that uses only aws-auth, has no
 // entries and rejects the call.
+//
+// It can't see a role that someone mapped in aws-auth. Reading that ConfigMap
+// needs access inside every cluster, so the README rules the mapping out instead.
 func hasAccessEntry(ctx context.Context, client eksAPI, cluster *ekstypes.Cluster, name, role string) (bool, error) {
 	switch cluster.Status {
 	case ekstypes.ClusterStatusPending, ekstypes.ClusterStatusCreating, ekstypes.ClusterStatusFailed:

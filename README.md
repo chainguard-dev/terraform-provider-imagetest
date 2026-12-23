@@ -70,7 +70,7 @@ the intended role. The EKS driver checks that the node profile holds the node ro
 * The EC2 driver creates no IAM resources. It requires `instance_profile_name`
   to launch an instance. An existing instance keeps the profile it has.
 * The EKS driver requires all three ARNs. It creates clusters that use access
-  entries only, because `aws-auth` does not accept a role with a path. It
+  entries only, because `aws-auth` can't name a role by an ARN with a path. It
   rejects pod identity associations, which would create roles, and
   `IMAGETEST_EKS_CLUSTER`.
 * A node role identifies a node to every cluster that uses it, so one cluster at
@@ -80,6 +80,9 @@ the intended role. The EKS driver checks that the node profile holds the node ro
   tag, a cluster with an access entry for the role, or an instance whose profile
   holds the role. After a failed or skipped teardown, delete the old cluster
   before the next run.
+* Don't map a supplied node role in the `aws-auth` ConfigMap of any cluster. The
+  driver can't read that ConfigMap in other clusters, so it doesn't notice such a
+  cluster while it has no nodes.
 * Give tests that do not trust each other different node roles, even if they run
   one after another. Credentials taken from a node stay valid until they expire,
   which can be after the node is gone.
