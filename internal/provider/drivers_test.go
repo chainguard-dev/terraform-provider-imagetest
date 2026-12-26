@@ -1,11 +1,14 @@
 package provider
 
 import (
+	"encoding/json"
 	"os"
 	"slices"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -144,5 +147,77 @@ func TestEC2DriverModelDecodes(t *testing.T) {
 	}
 	if want := []string{"g6.xlarge", "g5.xlarge"}; !slices.Equal(got, want) {
 		t.Errorf("fallback_instance_types = %v, want %v", got, want)
+	}
+}
+
+// TestTestImages checks the IMAGES the tests get. With the ssh driver's
+// load_images_over_ssh, each ref is the tag the driver loads the image
+// under, the one name that resolves on the host's daemon afterwards (see
+// sshhost.TestLoadedImageResolvesForTests); digest is still the image's,
+// and the driver still reads the image by its registry ref. Otherwise refs
+// are as resolved.
+func TestTestImages(t *testing.T) {
+	const (
+		hex = "256c88bb066424045021090932d50be93c8e3f2ce3586707702a401b146f3e43"
+		ref = "123456789012.dkr.ecr.us-west-2.amazonaws.com/imagetest@sha256:" + hex
+	)
+	images := TestsImageResource{"canary": ref}
+	ssh := func(load bool) *TestsDriversResourceModel {
+		return &TestsDriversResourceModel{SSH: &SSHDriverResourceModel{LoadImagesOverSSH: types.BoolValue(load)}}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		driver  DriverResourceModel
+		drivers *TestsDriversResourceModel
+		want    string
+	}{
+		{"ssh loading over ssh", DriverSSH, ssh(true), "123456789012.dkr.ecr.us-west-2.amazonaws.com/imagetest:imagetest-sha256-" + hex},
+		{"ssh pulling", DriverSSH, ssh(false), ref},
+		{"ssh with no driver config", DriverSSH, nil, ref},
+		{"another driver", DriverDockerInDocker, ssh(true), ref},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := &TestsResourceModel{Driver: tc.driver, Drivers: tc.drivers, Images: images}
+			raw, err := testImagesData(data)
+			if err != nil {
+				t.Fatalf("testImagesData() = %v", err)
+			}
+			var got map[string]TestsImagesParsed
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["canary"].Ref != tc.want {
+				t.Errorf("IMAGES canary ref = %s, want %s", got["canary"].Ref, tc.want)
+			}
+			if got["canary"].Digest != "sha256:"+hex {
+				t.Errorf("IMAGES canary digest = %s, want the image's digest", got["canary"].Digest)
+			}
+			imgs, err := data.Images.Resolve()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if refs := prePullRefs(imgs); !slices.Equal(refs, []string{ref}) {
+				t.Errorf("the driver reads %v, want the registry ref %s", refs, ref)
+			}
+		})
+	}
+}
+
+// TestSSHDriverConfigRegistryOptions checks that the ssh driver gets the
+// provider's load options, the very slice, so load_images_over_ssh reads
+// images with the keychain that publishes the test sandbox, and not the
+// shared options with their puller.
+func TestSSHDriverConfigRegistryOptions(t *testing.T) {
+	tr := TestsResource{
+		ropts:    []remote.Option{remote.WithUserAgent("shared")},
+		loadOpts: newRegistryOptions(authn.DefaultKeychain),
+	}
+	cfg, err := tr.sshDriverConfig(&TestsResourceModel{}, &SSHDriverResourceModel{LoadImagesOverSSH: types.BoolValue(true)})
+	if err != nil {
+		t.Fatalf("sshDriverConfig() = %v", err)
+	}
+	if len(cfg.RemoteOptions) != len(tr.loadOpts) || &cfg.RemoteOptions[0] != &tr.loadOpts[0] {
+		t.Errorf("ssh driver RemoteOptions is not the provider's load options")
 	}
 }

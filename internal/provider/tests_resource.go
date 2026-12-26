@@ -21,6 +21,7 @@ import (
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/provider/framework"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/retry"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/skip"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
@@ -61,6 +62,7 @@ type TestsResource struct {
 	repo             name.Repository   // The primary target_repository used for publishing test sandboxes
 	extraRepos       []name.Repository // Extra repositories to wire auth creds into drivers
 	ropts            []remote.Option
+	loadOpts         []remote.Option // ropts without the shared pusher and puller
 	entrypointLayers map[string][]v1.Layer
 	includeTests     map[string]string
 	excludeTests     map[string]string
@@ -321,6 +323,7 @@ func (t *TestsResource) Configure(ctx context.Context, req resource.ConfigureReq
 	t.repo = store.repo
 	t.extraRepos = store.extraRepos
 	t.ropts = store.ropts
+	t.loadOpts = store.loadOpts
 	t.entrypointLayers = store.entrypointLayers
 	t.includeTests = store.includeTests
 	t.excludeTests = store.excludeTests
@@ -412,12 +415,7 @@ func (t *TestsResource) do(ctx context.Context, data *TestsResourceModel) (ds di
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	imgsResolved, err := data.Images.Resolve()
-	if err != nil {
-		return []diag.Diagnostic{diag.NewErrorDiagnostic("failed to resolve images", err.Error())}
-	}
-
-	imgsResolvedData, err := json.Marshal(imgsResolved)
+	imgsResolvedData, err := testImagesData(data)
 	if err != nil {
 		return []diag.Diagnostic{diag.NewErrorDiagnostic("failed to resolve images", err.Error())}
 	}
@@ -837,6 +835,42 @@ type TestsImagesParsed struct {
 	Digest       string `json:"digest"`
 	PseudoTag    string `json:"pseudo_tag"`
 	Ref          string `json:"ref"`
+}
+
+// testImagesData returns the tests' IMAGES: the resource's images,
+// resolved, as testImages gives them.
+func testImagesData(data *TestsResourceModel) ([]byte, error) {
+	imgs, err := data.Images.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	if imgs, err = testImages(data, imgs); err != nil {
+		return nil, err
+	}
+	return json.Marshal(imgs)
+}
+
+// testImages returns the images as the tests see them in IMAGES. With the
+// ssh driver's load_images_over_ssh, the driver loads each image into the
+// host's daemon under a tag (sshhost.LoadedName), and neither image store
+// finds a loaded image by the digest it was read by. So there each ref is
+// that tag, and a test that inspects or runs the image through the host's
+// Docker socket finds it; digest is still the image's digest. Every other
+// driver pulls the image by its ref, which then resolves as given.
+func testImages(data *TestsResourceModel, imgs map[string]TestsImagesParsed) (map[string]TestsImagesParsed, error) {
+	if data.Driver != DriverSSH || data.Drivers == nil || data.Drivers.SSH == nil || !data.Drivers.SSH.LoadImagesOverSSH.ValueBool() {
+		return imgs, nil
+	}
+	out := make(map[string]TestsImagesParsed, len(imgs))
+	for k, img := range imgs {
+		ref, err := name.ParseReference(img.Ref)
+		if err != nil {
+			return nil, fmt.Errorf("parsing image %q: %w", k, err)
+		}
+		img.Ref = sshhost.LoadedName(ref).String()
+		out[k] = img
+	}
+	return out, nil
 }
 
 func (t *TestsResource) buildTestImages(ctx context.Context, data *TestsResourceModel, trepo name.Repository, imgsResolvedData []byte, id string) ([]name.Reference, diag.Diagnostics) {

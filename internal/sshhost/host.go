@@ -19,6 +19,7 @@ import (
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/harness"
 	issh "github.com/chainguard-dev/terraform-provider-imagetest/internal/ssh"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kballard/go-shellquote"
 	"go.opentelemetry.io/otel"
 	"golang.org/x/crypto/ssh"
@@ -68,6 +69,19 @@ type Host struct {
 	// PATH and credentials that can read ECR, such as an EC2 instance
 	// profile. Pulls fail without them.
 	PullECRWithHostCredentials bool
+
+	// LoadImagesOverSSH reads each image from its registry here, with
+	// RemoteOptions and for the daemon's platform, and loads it into
+	// the host's daemon over the Docker tunnel, under LoadedName. No
+	// registry credential reaches the host, so the host needs none of its
+	// own. An image the daemon already has, by config or manifest digest,
+	// is not sent again. It excludes PullECRWithHostCredentials.
+	LoadImagesOverSSH bool
+
+	// RemoteOptions are the registry options LoadImagesOverSSH reads
+	// images with, its keychain among them. Empty means
+	// authn.DefaultKeychain alone.
+	RemoteOptions []remote.Option
 
 	// LockPath, when set, is a file on the host the driver takes an
 	// exclusive flock on for the length of the run, see AcquireLock.

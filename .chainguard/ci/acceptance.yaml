@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Acceptance tests against Docker, one check per supported Terraform version,
-# and the EC2 driver against floci, an AWS emulator.
+# the image load against Docker's containerd image store, and the EC2 driver
+# against floci, an AWS emulator.
 version: 1
 
 # Every terraform-1.x package installs /usr/bin/terraform, so each version is
@@ -22,6 +23,7 @@ checks:
         - git
         - jq # the docker harness tests inspect containers with it
         - ko
+        - openssh-client # the ssh driver's tunnel, in TestAccTestsResourceSSHLoadImages
         - terraform-1.14~1.14
       services: &services
         - docker
@@ -37,6 +39,9 @@ checks:
         TF_ACC: "1"
         TF_LOG: info
         IMAGETEST_REGISTRY: localhost:5005
+        # TestLoadImageDocker fails unless the daemon runs this image store,
+        # and fails rather than skips without a daemon.
+        IMAGETEST_DOCKER_IMAGE_STORE: classic
     trigger: [presubmit, postsubmit]
     resources: medium
     timeout: 30m
@@ -74,6 +79,7 @@ checks:
         - git
         - jq
         - ko
+        - openssh-client
         - terraform-1.15~1.15
       services: *services
       vars: *vars
@@ -94,6 +100,7 @@ checks:
         - git
         - jq
         - ko
+        - openssh-client
         - terraform-1.16~1.16
       services: *services
       vars: *vars
@@ -114,6 +121,7 @@ checks:
         - git
         - jq
         - ko
+        - openssh-client
         - terraform-1.17~1.17
       services: *services
       vars: *vars
@@ -123,6 +131,34 @@ checks:
     network:
       egress: *egress
     script: *script
+
+  acceptance-containerd-store:
+    description: >-
+      Runs TestLoadImageDocker, which loads an image into the daemon twice
+      and expects the second load to send nothing, against a Docker daemon
+      on the containerd image store. The test checks the daemon runs that
+      store. The other acceptance checks run the classic store.
+    environment:
+      packages:
+        - go-1.27~1.27
+        - bash
+        - git
+      services:
+        - uses: docker
+          with: {image_store: containerd}
+      vars:
+        GOTOOLCHAIN: local
+        GOTMPDIR: /var/tmp
+        TMPDIR: /var/tmp
+        IMAGETEST_DOCKER_IMAGE_STORE: containerd
+    trigger: [presubmit, postsubmit]
+    timeout: 15m
+    network:
+      egress:
+        - proxy.golang.org
+        - sum.golang.org
+        - storage.googleapis.com
+    cmd: [go, test, -count=1, -v, -run, ^TestLoadImageDocker$, ./internal/sshhost/]
 
   floci:
     description: >-

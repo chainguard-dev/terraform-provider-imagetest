@@ -7,6 +7,7 @@ import (
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 // Config configures the ssh driver.
@@ -43,6 +44,20 @@ type Config struct {
 	// registry credentials to the daemon. The host needs the helper on its
 	// PATH and credentials that can read the registry.
 	PullECRWithHostCredentials bool
+
+	// LoadImagesOverSSH reads each image from its registry with
+	// RemoteOptions and loads it into the host's daemon over the Docker
+	// tunnel, so no registry credential reaches the host. An image the
+	// daemon already has is not sent again. A by-digest image is loaded
+	// under sshhost.LoadedName, the name the tests then get as its IMAGES
+	// ref. It can't be set with PullECRWithHostCredentials.
+	LoadImagesOverSSH bool
+
+	// RemoteOptions are the registry options LoadImagesOverSSH reads
+	// images with. The provider passes its own, so the keychain that
+	// publishes the test sandbox reads it here too. Empty means
+	// authn.DefaultKeychain alone.
+	RemoteOptions []remote.Option
 
 	// Commands run on the host on failure, see Diagnose.
 	OnFailure []string
@@ -89,6 +104,9 @@ func (c *Config) validate() error {
 	}
 	if c.SSHPort < 1 || c.SSHPort > 65535 {
 		return fmt.Errorf("ssh_port %d is out of range", c.SSHPort)
+	}
+	if c.LoadImagesOverSSH && c.PullECRWithHostCredentials {
+		return fmt.Errorf("load_images_over_ssh and pull_ecr_with_host_credentials can't both be set: one loads images over the tunnel, the other pulls them on the host")
 	}
 	if c.LockPath != "" && !path.IsAbs(c.LockPath) {
 		return fmt.Errorf("lock_path %q must be an absolute path on the host", c.LockPath)
