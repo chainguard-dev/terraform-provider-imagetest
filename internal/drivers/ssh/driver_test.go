@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -218,7 +219,8 @@ func TestSetupSSHConnectionError(t *testing.T) {
 	known := filepath.Join(dir, "known_hosts")
 	require.NoError(t, os.WriteFile(known, fmt.Appendf(nil, "[127.0.0.1]:%d %s\n", port, testHostKeyLine), 0o644))
 
-	d, err := NewDriver(Config{Host: "127.0.0.1", SSHPort: int32(port), SSHKey: key, KnownHosts: known, LockPath: "/var/lock/imagetest/gpu"})
+	ropts := []remote.Option{remote.WithUserAgent("imagetest-test")}
+	d, err := NewDriver(Config{Host: "127.0.0.1", SSHPort: int32(port), SSHKey: key, KnownHosts: known, LockPath: "/var/lock/imagetest/gpu", RemoteOptions: ropts})
 	require.NoError(t, err)
 
 	err = d.Setup(t.Context())
@@ -234,6 +236,9 @@ func TestSetupSSHConnectionError(t *testing.T) {
 	// The host was loaded, so Diagnose can still try the on_failure
 	// commands. No lock was taken and nothing was pushed on the stack.
 	assert.NotNil(t, d.host)
+	if assert.Len(t, d.host.RemoteOptions, len(ropts)) {
+		assert.Same(t, &ropts[0], &d.host.RemoteOptions[0], "the host loads images with the driver's registry options")
+	}
 	assert.Nil(t, d.releaseLock)
 	require.NoError(t, d.Teardown(t.Context()))
 }

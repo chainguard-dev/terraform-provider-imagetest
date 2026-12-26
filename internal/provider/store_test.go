@@ -3,9 +3,12 @@ package provider
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"io"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/stretchr/testify/assert"
@@ -107,4 +110,48 @@ func TestEntrypointPathAllowed(t *testing.T) {
 	for _, p := range denied {
 		assert.False(t, entrypointPathAllowed(p), "expected %q to be denied", p)
 	}
+}
+
+// TestProviderKeychainDetachesGoogleContext checks that the Google keychain
+// resolves under a context that keeps the caller's values but not its
+// cancellation or deadline: google.Keychain keeps its first context for
+// every later token refresh.
+func TestProviderKeychainDetachesGoogleContext(t *testing.T) {
+	type key struct{}
+	rec := &recordingKeychain{}
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), key{}, "value"))
+	cancel()
+
+	res, err := name.NewRegistry("us-docker.pkg.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authn.Resolve(ctx, providerKeychain(rec), res); err != nil {
+		t.Fatalf("Resolve() = %v", err)
+	}
+	if rec.ctx == nil {
+		t.Fatal("the Google keychain was not asked")
+	}
+	if err := rec.ctx.Err(); err != nil {
+		t.Errorf("the Google keychain got a context that is done: %v", err)
+	}
+	if _, ok := rec.ctx.Deadline(); ok {
+		t.Error("the Google keychain got a context with a deadline")
+	}
+	if got := rec.ctx.Value(key{}); got != "value" {
+		t.Errorf("the Google keychain's context lost the caller's values: %v", got)
+	}
+}
+
+// recordingKeychain records the context it resolves with and resolves
+// anonymously.
+type recordingKeychain struct{ ctx context.Context }
+
+func (r *recordingKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+	return authn.Anonymous, nil
+}
+
+func (r *recordingKeychain) ResolveContext(ctx context.Context, _ authn.Resource) (authn.Authenticator, error) {
+	r.ctx = ctx
+	return authn.Anonymous, nil
 }

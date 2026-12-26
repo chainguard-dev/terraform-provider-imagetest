@@ -6,7 +6,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -199,5 +201,23 @@ func TestTestImages(t *testing.T) {
 				t.Errorf("the driver reads %v, want the registry ref %s", refs, ref)
 			}
 		})
+	}
+}
+
+// TestSSHDriverConfigRegistryOptions checks that the ssh driver gets the
+// provider's load options, the very slice, so load_images_over_ssh reads
+// images with the keychain that publishes the test sandbox, and not the
+// shared options with their puller.
+func TestSSHDriverConfigRegistryOptions(t *testing.T) {
+	tr := TestsResource{
+		ropts:    []remote.Option{remote.WithUserAgent("shared")},
+		loadOpts: newRegistryOptions(authn.DefaultKeychain),
+	}
+	cfg, err := tr.sshDriverConfig(&TestsResourceModel{}, &SSHDriverResourceModel{LoadImagesOverSSH: types.BoolValue(true)})
+	if err != nil {
+		t.Fatalf("sshDriverConfig() = %v", err)
+	}
+	if len(cfg.RemoteOptions) != len(tr.loadOpts) || &cfg.RemoteOptions[0] != &tr.loadOpts[0] {
+		t.Errorf("ssh driver RemoteOptions is not the provider's load options")
 	}
 }

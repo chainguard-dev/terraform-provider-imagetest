@@ -56,7 +56,7 @@
 //     host with the host's own AWS credentials through
 //     docker-credential-ecr-login, which caches the ECR token under the
 //     host user's home. With Config.LoadImagesOverSSH, the driver reads
-//     each image from its registry with the caller's keychain and loads it
+//     each image from its registry with Config.RemoteOptions and loads it
 //     over the Docker tunnel, in the archive format docker save writes,
 //     which both of Docker's image stores read. It loads only an image for
 //     exactly the daemon's OS and architecture at its baseline CPU variant

@@ -74,14 +74,14 @@ func (h *Host) containerImage(ref name.Reference) string {
 }
 
 // loadImage copies ref into the host's daemon over the Docker tunnel. It
-// reads the image from its registry with the caller's keychain, selecting
+// reads the image from its registry with ropts (see remoteImage), selecting
 // from a multi-arch index for the daemon's platform (see daemonPlatform and
 // selectManifest), so no registry credential reaches the host. When the
 // daemon already has the image under its loaded name, with an ID that is
 // the image's config or manifest digest, nothing is sent. Otherwise the
 // image goes over as a docker save archive (see writeArchive), streamed as
 // it is read, and the bytes sent and the time taken are logged.
-func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) error {
+func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, ropts ...remote.Option) error {
 	log := clog.FromContext(ctx)
 
 	platform, err := daemonPlatform(ctx, cli)
@@ -95,7 +95,7 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference) erro
 	// so a read blocked on a stalled registry can't outlive the tunnel.
 	readCtx, cancelReads := context.WithCancel(ctx)
 	defer cancelReads()
-	img, err := remoteImage(readCtx, ref, platform)
+	img, err := remoteImage(readCtx, ref, platform, ropts...)
 	if err != nil {
 		return err
 	}
@@ -183,18 +183,21 @@ func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, 
 	return p, nil
 }
 
-// remoteImage reads ref from its registry with the caller's keychain. For
-// an index it selects the image for platform (see imageFromIndex), not
-// with remote.WithPlatform: that takes the first child whose OS and
-// architecture match, whatever its variant. A single image is checked the
-// same way, by its config (see configMatches), so an image for another
-// platform, or an artifact that is not an image (see isRunnable), fails
-// here, before anything is sent.
-func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform) (ggcrv1.Image, error) {
-	desc, err := remote.Get(ref,
-		remote.WithContext(ctx),
-		remote.WithAuthFromKeychain(authn.DefaultKeychain),
-	)
+// remoteImage reads ref from its registry with ropts, the provider's
+// registry options (Host.RemoteOptions), or authn.DefaultKeychain alone
+// when there are none. ctx is added last, so it bounds every read whatever
+// ropts holds. For an index it selects the image for platform (see
+// imageFromIndex), not with remote.WithPlatform: that takes the first
+// child whose OS and architecture match, whatever its variant. A single
+// image is checked the same way, by its config (see configMatches), so an
+// image for another platform, or an artifact that is not an image (see
+// isRunnable), fails here, before anything is sent.
+func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform, ropts ...remote.Option) (ggcrv1.Image, error) {
+	opts := slices.Clip(ropts)
+	if len(opts) == 0 {
+		opts = []remote.Option{remote.WithAuthFromKeychain(authn.DefaultKeychain)}
+	}
+	desc, err := remote.Get(ref, append(opts, remote.WithContext(ctx))...)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}

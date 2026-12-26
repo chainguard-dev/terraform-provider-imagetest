@@ -713,72 +713,85 @@ kubectl rollout status deployment/coredns -n kube-system --timeout=60s
 		return mc2.NewDriver(id, driverCfg, ec2Client, iamClient)
 
 	case DriverSSH:
-		cfg := driversCfg.SSH
-		if cfg == nil {
-			return nil, fmt.Errorf("the ssh driver was specified, but no configuration was provided")
-		}
-
-		driverCfg := sshdriver.Config{
-			Host:       cfg.Host.ValueString(),
-			SSHUser:    cfg.SSHUser.ValueString(),
-			SSHKey:     cfg.SSHKey.ValueString(),
-			KnownHosts: cfg.KnownHosts.ValueString(),
-			Shell:      cfg.Shell.ValueString(),
-			GPUs:       cfg.GPUs.ValueString(),
-			OnFailure:  cfg.OnFailure,
-			LockPath:   cfg.LockPath.ValueString(),
-			Env:        make(map[string]string),
-
-			PullECRWithHostCredentials: cfg.PullECRWithHostCredentials.ValueBool(),
-			LoadImagesOverSSH:          cfg.LoadImagesOverSSH.ValueBool(),
-		}
-
-		var err error
-		if driverCfg.SSHPort, err = portFromModel("ssh.ssh_port", cfg.SSHPort); err != nil {
+		driverCfg, err := t.sshDriverConfig(data, driversCfg.SSH)
+		if err != nil {
 			return nil, err
 		}
-
-		if v, ok := os.LookupEnv("IMAGETEST_SKIP_TEARDOWN"); ok && v != "" {
-			driverCfg.SkipTeardown = true
-		}
-
-		// The driver pulls the images under test into the host's daemon
-		// before the tests run, with the caller's registry credentials or,
-		// for ECR images when configured, with the host's own.
-		imgs, err := data.Images.Resolve()
-		if err != nil {
-			return nil, fmt.Errorf("resolving images for pre-pull: %w", err)
-		}
-		driverCfg.PrePullImages = prePullRefs(imgs)
-
-		for _, cmd := range cfg.SetupCommands {
-			driverCfg.SetupCommands = append(driverCfg.SetupCommands, cmd.ValueString())
-		}
-		for k, v := range cfg.Env.Elements() {
-			if v.IsNull() || v.IsUnknown() {
-				continue
-			}
-			if strVal, ok := v.(types.String); ok {
-				driverCfg.Env[k] = strVal.ValueString()
-			}
-		}
-		for _, mount := range cfg.VolumeMounts {
-			driverCfg.VolumeMounts = append(driverCfg.VolumeMounts, mount.ValueString())
-		}
-		for _, mount := range cfg.DeviceMounts {
-			driverCfg.DeviceMounts = append(driverCfg.DeviceMounts, mount.ValueString())
-		}
-
-		driverCfg.Timeouts, err = parseTimeoutsModel(cfg.Timeouts)
-		if err != nil {
-			return nil, fmt.Errorf("ssh: %w", err)
-		}
-
 		return sshdriver.NewDriver(driverCfg)
 
 	default:
 		return nil, fmt.Errorf("no matching driver: %s", data.Driver)
 	}
+}
+
+// sshDriverConfig builds the ssh driver's configuration from the tests
+// resource and its ssh block.
+func (t TestsResource) sshDriverConfig(data *TestsResourceModel, cfg *SSHDriverResourceModel) (sshdriver.Config, error) {
+	if cfg == nil {
+		return sshdriver.Config{}, fmt.Errorf("the ssh driver was specified, but no configuration was provided")
+	}
+
+	driverCfg := sshdriver.Config{
+		Host:       cfg.Host.ValueString(),
+		SSHUser:    cfg.SSHUser.ValueString(),
+		SSHKey:     cfg.SSHKey.ValueString(),
+		KnownHosts: cfg.KnownHosts.ValueString(),
+		Shell:      cfg.Shell.ValueString(),
+		GPUs:       cfg.GPUs.ValueString(),
+		OnFailure:  cfg.OnFailure,
+		LockPath:   cfg.LockPath.ValueString(),
+		Env:        make(map[string]string),
+
+		PullECRWithHostCredentials: cfg.PullECRWithHostCredentials.ValueBool(),
+		LoadImagesOverSSH:          cfg.LoadImagesOverSSH.ValueBool(),
+		// The provider's keychain and user agent, so load_images_over_ssh
+		// reads images with the keychain that publishes the test sandbox,
+		// Google's included, but not through the shared puller (see
+		// newRegistryOptions).
+		RemoteOptions: t.loadOpts,
+	}
+
+	var err error
+	if driverCfg.SSHPort, err = portFromModel("ssh.ssh_port", cfg.SSHPort); err != nil {
+		return sshdriver.Config{}, err
+	}
+
+	if v, ok := os.LookupEnv("IMAGETEST_SKIP_TEARDOWN"); ok && v != "" {
+		driverCfg.SkipTeardown = true
+	}
+
+	// The driver pulls the images under test into the host's daemon
+	// before the tests run, with the caller's registry credentials or,
+	// for ECR images when configured, with the host's own.
+	imgs, err := data.Images.Resolve()
+	if err != nil {
+		return sshdriver.Config{}, fmt.Errorf("resolving images for pre-pull: %w", err)
+	}
+	driverCfg.PrePullImages = prePullRefs(imgs)
+
+	for _, cmd := range cfg.SetupCommands {
+		driverCfg.SetupCommands = append(driverCfg.SetupCommands, cmd.ValueString())
+	}
+	for k, v := range cfg.Env.Elements() {
+		if v.IsNull() || v.IsUnknown() {
+			continue
+		}
+		if strVal, ok := v.(types.String); ok {
+			driverCfg.Env[k] = strVal.ValueString()
+		}
+	}
+	for _, mount := range cfg.VolumeMounts {
+		driverCfg.VolumeMounts = append(driverCfg.VolumeMounts, mount.ValueString())
+	}
+	for _, mount := range cfg.DeviceMounts {
+		driverCfg.DeviceMounts = append(driverCfg.DeviceMounts, mount.ValueString())
+	}
+
+	driverCfg.Timeouts, err = parseTimeoutsModel(cfg.Timeouts)
+	if err != nil {
+		return sshdriver.Config{}, fmt.Errorf("ssh: %w", err)
+	}
+	return driverCfg, nil
 }
 
 // portFromModel narrows a port attribute to int32. Null keeps 0, the

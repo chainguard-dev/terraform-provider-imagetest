@@ -25,6 +25,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
@@ -528,7 +529,14 @@ func testRegistry(t *testing.T, ps ...ggcrv1.Platform) (name.Digest, []ggcrv1.Im
 // images in the same order.
 func testIndexRegistry(t *testing.T, entries ...indexEntry) (name.Digest, []ggcrv1.Image) {
 	t.Helper()
-	repo := testRepo(t)
+	return pushIndex(t, testRepo(t), nil, entries...)
+}
+
+// pushIndex pushes an OCI index of entries, in order, to repo with ropts.
+// It returns the index's by-digest reference and the images in the same
+// order.
+func pushIndex(t *testing.T, repo name.Repository, ropts []remote.Option, entries ...indexEntry) (name.Digest, []ggcrv1.Image) {
+	t.Helper()
 	var images []ggcrv1.Image
 	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
 	for _, e := range entries {
@@ -536,7 +544,7 @@ func testIndexRegistry(t *testing.T, entries ...indexEntry) (name.Digest, []ggcr
 		images = append(images, img)
 		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{Add: img, Platform: e.listed})
 	}
-	if err := remote.WriteIndex(repo.Tag("latest"), idx); err != nil {
+	if err := remote.WriteIndex(repo.Tag("latest"), idx, ropts...); err != nil {
 		t.Fatal(err)
 	}
 	d, err := idx.Digest()
@@ -544,6 +552,44 @@ func testIndexRegistry(t *testing.T, entries ...indexEntry) (name.Digest, []ggcr
 		t.Fatal(err)
 	}
 	return repo.Digest(d.String()), images
+}
+
+// basicAuthRepo is a repository on an in-process registry that answers
+// only requests with user and password, and a keychain that holds them for
+// that registry alone. Docker's config is pointed at an empty directory, so
+// authn.DefaultKeychain has nothing for it.
+func basicAuthRepo(t *testing.T, user, password string) (name.Repository, authn.Keychain) {
+	t.Helper()
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	reg := registry.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != user || p != password {
+			w.Header().Set("WWW-Authenticate", `Basic realm="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		reg.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo, registryKeychain{registry: repo.RegistryStr(), auth: &authn.Basic{Username: user, Password: password}}
+}
+
+// registryKeychain resolves auth for one registry and anonymous for any
+// other, like the provider's Google keychain for Artifact Registry.
+type registryKeychain struct {
+	registry string
+	auth     authn.Authenticator
+}
+
+func (k registryKeychain) Resolve(r authn.Resource) (authn.Authenticator, error) {
+	if r.RegistryStr() == k.registry {
+		return k.auth, nil
+	}
+	return authn.Anonymous, nil
 }
 
 // testImageRegistry pushes a single image, not an index, for platform to an
@@ -695,6 +741,46 @@ func TestLoadImage(t *testing.T) {
 				t.Errorf("load requests after a second loadImage = %d, want 1: an image already on the host is not sent again", d.loadRequests)
 			}
 		})
+	}
+}
+
+// TestLoadImageRegistryOptions loads from a registry that only the
+// keychain in Host.RemoteOptions can read, as the provider's Google
+// keychain alone can read a private Artifact Registry repository. Without
+// the options the read is anonymous and fails before any load request;
+// with them, pullImage loads the image.
+func TestLoadImageRegistryOptions(t *testing.T) {
+	repo, kc := basicAuthRepo(t, "imagetest", "sandbox-secret")
+	// Shaped like the provider's load options (newRegistryOptions there):
+	// its keychain and user agent, no shared puller. With spare capacity,
+	// which the loader must not append into, since every test resource
+	// shares the provider's slice.
+	ropts := make([]remote.Option, 2, 3)
+	ropts[0] = remote.WithAuthFromKeychain(kc)
+	ropts[1] = remote.WithUserAgent("terraform-provider-imagetest")
+	ref, images := pushIndex(t, repo, ropts, listed(linuxAMD64), listed(linuxARM64))
+
+	d := &fakeDaemon{arch: "arm64"}
+	cli := fakeDaemonClient(t, d)
+
+	err := loadImage(t.Context(), cli, ref)
+	if err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("loadImage() with no registry options = %v, want the registry's 401", err)
+	}
+	if d.loadRequests != 0 {
+		t.Fatalf("load requests after a failed read = %d, want 0", d.loadRequests)
+	}
+
+	h := &Host{LoadImagesOverSSH: true, RemoteOptions: ropts}
+	if err := h.pullImage(t.Context(), cli, ref); err != nil {
+		t.Fatalf("pullImage() with the keychain in RemoteOptions = %v", err)
+	}
+	img, ok := d.lookup(LoadedName(ref).String())
+	if want := wantID(t, classicStore, images[1]); !ok || img.ID != want {
+		t.Errorf("daemon has %s as %q, want the arm64 image's ID %s", LoadedName(ref), img.ID, want)
+	}
+	if ropts[:3][2] != nil {
+		t.Error("loading wrote into the spare capacity of the caller's registry options")
 	}
 }
 
