@@ -1614,6 +1614,83 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 	}
 }
 
+// closeTracker is a request body that records whether it was closed.
+type closeTracker struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeTracker) Close() error { c.closed = true; return nil }
+
+// roundTripperFunc is an http.RoundTripper made from a function.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestRegistryGuardClosesRefusedBody checks that registryGuard closes the
+// body of a request it refuses, as an http.RoundTripper must, and never
+// passes that request on. A token request is a POST with the credentials in
+// its body.
+func TestRegistryGuardClosesRefusedBody(t *testing.T) {
+	// redirected returns a request that is the nth redirect of a chain.
+	redirected := func(n int) *http.Request {
+		var prev *http.Request
+		for range n {
+			r := httptest.NewRequest(http.MethodGet, "https://registry.example.com/v2/", nil)
+			if prev != nil {
+				r.Response = &http.Response{Request: prev}
+			}
+			prev = r
+		}
+		r := httptest.NewRequest(http.MethodPost, "https://registry.example.com/token", nil)
+		r.Response = &http.Response{Request: prev}
+		return r
+	}
+	for _, tc := range []struct {
+		name    string
+		req     *http.Request
+		wantErr string
+	}{
+		{name: "plain HTTP", req: httptest.NewRequest(http.MethodPost, "http://10.255.0.1:5000/token", nil), wantErr: "plain HTTP"},
+		{name: "past the redirect limit", req: redirected(maxRedirects + 1), wantErr: "redirects"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &closeTracker{Reader: strings.NewReader("password=secret")}
+			tc.req.Body = body
+			inner := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				t.Error("the refused request reached the inner transport")
+				return nil, errors.New("unexpected")
+			})
+			resp, err := registryGuard{inner: inner}.RoundTrip(tc.req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("RoundTrip() = %v, want an error with %q", err, tc.wantErr)
+			}
+			if !body.closed {
+				t.Error("the refused request's body was not closed")
+			}
+		})
+	}
+	// The last redirect net/http itself would follow still goes through.
+	t.Run("at the redirect limit", func(t *testing.T) {
+		passed := false
+		inner := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			passed = true
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		resp, err := registryGuard{inner: inner}.RoundTrip(redirected(maxRedirects))
+		if err != nil {
+			t.Fatalf("RoundTrip() = %v, want the request passed on", err)
+		}
+		_ = resp.Body.Close()
+		if !passed {
+			t.Error("the request did not reach the inner transport")
+		}
+	})
+}
+
 // TestWriteArchive checks that the archive's two halves name the same
 // image: manifest.json, which the classic store reads, and the OCI layout,
 // which the containerd store reads, with the registry's manifest as is.
