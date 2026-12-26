@@ -191,21 +191,22 @@ func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, 
 // Tests replace it to reach their registries at other addresses.
 var registryTransport http.RoundTripper = remote.DefaultTransport
 
-// maxRedirects is how many redirects one registry request may follow, as
-// net/http allows by default.
+// maxRedirects is net/http's default redirect limit: it refuses the 10th
+// redirect, so it follows at most 9.
 const maxRedirects = 10
 
 // registryGuard sends a registry request through inner, and refuses it
 // instead in two cases. Every request of a read, token requests and each
 // redirect included, passes through here.
 //   - Plain HTTP to a host that is not loopback. go-containerregistry falls
-//     back to HTTP for a registry on a private (RFC 1918) address when HTTPS
-//     fails, and its basic and token transports then send the caller's
-//     credentials in the clear. Docker pulls over HTTP only from a loopback
+//     back to HTTP when HTTPS fails for a registry on a private (RFC 1918)
+//     address, a *.local or *.localhost name, or one marked name.Insecure,
+//     and its basic and token transports then send the caller's credentials
+//     in the clear. Docker pulls over HTTP only from a loopback
 //     registry or one configured as insecure (moby
 //     daemon/pkg/registry/config.go), and a load stands in for the host's own
 //     pull, so it reads only what that pull could by default.
-//   - A redirect past maxRedirects. go-containerregistry's redirect check
+//   - The maxRedirects-th redirect, as net/http refuses it. go-containerregistry's redirect check
 //     (checkRedirectSSRF) replaces net/http's limit and allows any number of
 //     redirects to the registry's own host, so a registry that redirects to
 //     itself would hold the load, and every request of the chain, in memory
@@ -228,7 +229,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
 		hops++
 	}
-	if hops > maxRedirects {
+	if hops >= maxRedirects {
 		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", req.URL.Redacted(), maxRedirects))
 	}
 	return g.inner.RoundTrip(req)
@@ -247,7 +248,8 @@ func isLoopback(host string) bool {
 // registry options (Host.RemoteOptions), or authn.DefaultKeychain alone
 // when there are none. The transport (registryGuard over
 // registryTransport) and ctx are added last, so they hold for every read
-// whatever ropts holds. For an index it selects the image for platform (see
+// whatever ropts holds, except remote.Reuse: a puller in ropts reads with
+// its own transport, so the provider passes none. For an index it selects the image for platform (see
 // imageFromIndex), not with remote.WithPlatform: that takes the first
 // child whose OS and architecture match, whatever its variant. A single
 // image is checked the same way, by its config (see configMatches), so an

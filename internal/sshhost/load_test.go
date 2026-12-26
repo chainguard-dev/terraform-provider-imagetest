@@ -1652,7 +1652,7 @@ func TestRegistryGuardClosesRefusedBody(t *testing.T) {
 		wantErr string
 	}{
 		{name: "plain HTTP", req: httptest.NewRequest(http.MethodPost, "http://10.255.0.1:5000/token", nil), wantErr: "plain HTTP"},
-		{name: "past the redirect limit", req: redirected(maxRedirects + 1), wantErr: "redirects"},
+		{name: "at the redirect limit", req: redirected(maxRedirects), wantErr: "redirects"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := &closeTracker{Reader: strings.NewReader("password=secret")}
@@ -1673,14 +1673,14 @@ func TestRegistryGuardClosesRefusedBody(t *testing.T) {
 			}
 		})
 	}
-	// The last redirect net/http itself would follow still goes through.
-	t.Run("at the redirect limit", func(t *testing.T) {
+	// The last redirect net/http itself would follow, the 9th, still goes through.
+	t.Run("below the redirect limit", func(t *testing.T) {
 		passed := false
 		inner := roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			passed = true
 			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 		})
-		resp, err := registryGuard{inner: inner}.RoundTrip(redirected(maxRedirects))
+		resp, err := registryGuard{inner: inner}.RoundTrip(redirected(maxRedirects - 1))
 		if err != nil {
 			t.Fatalf("RoundTrip() = %v, want the request passed on", err)
 		}
