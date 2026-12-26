@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -321,11 +324,26 @@ func checkLayout(files map[string][]byte) error {
 // configPlatform parses an image config whole, as both stores do, and
 // returns its platform. Like both stores (moby image/tarexport/load.go,
 // containerd core/unpack/unpacker.go), it refuses a config whose diff IDs
-// are not one for each of the image's layers.
-func configPlatform(config []byte, layers int) (ocispec.Platform, error) {
+// are not one for each of the image's layers. For the classic store it
+// also refuses a config with no rootfs, or a null one: moby's
+// image.NewFromJSON decodes rootfs into a pointer and refuses nil, where
+// containerd's value field keeps an earlier rootfs, or none.
+func configPlatform(config []byte, layers int, store imageStore) (ocispec.Platform, error) {
 	var cfg ggcrv1.ConfigFile
 	if err := json.Unmarshal(config, &cfg); err != nil {
 		return ocispec.Platform{}, err
+	}
+	if store == classicStore {
+		var root struct {
+			RootFS *ggcrv1.RootFS `json:"rootfs"`
+		}
+		if err := json.Unmarshal(config, &root); err != nil {
+			return ocispec.Platform{}, err
+		}
+		if root.RootFS == nil {
+			return ocispec.Platform{}, errors.New("invalid image JSON, no RootFS key")
+		}
+		cfg.RootFS = *root.RootFS
 	}
 	if n := len(cfg.RootFS.DiffIDs); n != layers {
 		return ocispec.Platform{}, fmt.Errorf("number of layers and diffIDs don't match: %d != %d", layers, n)
@@ -376,7 +394,7 @@ func importLayout(files map[string][]byte) (map[string]fakeImage, error) {
 				return nil, err
 			}
 		}
-		p, err := configPlatform(config, len(m.Layers))
+		p, err := configPlatform(config, len(m.Layers), containerdStore)
 		if err != nil {
 			return nil, err
 		}
@@ -406,7 +424,7 @@ func importManifestJSON(files map[string][]byte, store imageStore) (map[string]f
 		if !ok {
 			return nil, fmt.Errorf("config %s missing from the archive", m.Config)
 		}
-		p, err := configPlatform(config, len(m.Layers))
+		p, err := configPlatform(config, len(m.Layers), store)
 		if err != nil {
 			return nil, err
 		}
@@ -1083,6 +1101,67 @@ func pushRawImage(t *testing.T, repo name.Repository, config rawBlob, layers ...
 	return pushRaw(t, repo, types.OCIManifestSchema1, m)
 }
 
+// rawManifestRepo returns a repository in a new in-process registry that
+// also serves, by digest and as they are, the manifests given to serve,
+// which returns each one's descriptor. The registry itself refuses to store
+// a manifest it can't parse whole.
+func rawManifestRepo(t *testing.T) (name.Repository, func(types.MediaType, []byte) ocispec.Descriptor) {
+	t.Helper()
+	reg := registry.New()
+	var mu sync.Mutex
+	raw := map[string]rawManifest{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, d, ok := strings.Cut(r.URL.Path, "/manifests/"); ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			mu.Lock()
+			m, ok := raw[d]
+			mu.Unlock()
+			if ok {
+				w.Header().Set("Content-Type", string(m.mt))
+				w.Header().Set("Docker-Content-Digest", d)
+				w.Header().Set("Content-Length", strconv.Itoa(len(m.b)))
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(m.b)
+				}
+				return
+			}
+		}
+		reg.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/raw-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repo, func(mt types.MediaType, b []byte) ocispec.Descriptor {
+		d := sha256Digest(b)
+		mu.Lock()
+		raw[d] = rawManifest{b: b, mt: mt}
+		mu.Unlock()
+		return ocispec.Descriptor{MediaType: string(mt), Digest: digest.Digest(d), Size: int64(len(b))}
+	}
+}
+
+// pushRawImageSuffix pushes config and layers to repo, and serves an OCI
+// image manifest naming them, with suffix after its JSON, through serve
+// (see rawManifestRepo). It returns the manifest's descriptor.
+func pushRawImageSuffix(t *testing.T, repo name.Repository, serve func(types.MediaType, []byte) ocispec.Descriptor, suffix string, config rawBlob, layers ...rawBlob) ocispec.Descriptor {
+	t.Helper()
+	m := ocispec.Manifest{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageManifest, Config: config.descriptor()}
+	for _, b := range append([]rawBlob{config}, layers...) {
+		if err := remote.WriteLayer(repo, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, l := range layers {
+		m.Layers = append(m.Layers, l.descriptor())
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serve(types.OCIManifestSchema1, append(b, suffix...))
+}
+
 // pushRawIndex pushes an OCI index of manifests, in order, to repo, and
 // returns its by-digest reference.
 func pushRawIndex(t *testing.T, repo name.Repository, manifests ...ocispec.Descriptor) name.Digest {
@@ -1338,6 +1417,200 @@ func TestLoadImageConfigPreflight(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestLoadImageRawPreflight checks configs and manifests that
+// go-containerregistry reads as valid but a store refuses once it has read
+// the whole archive: a config with no rootfs, or a null one, which the
+// classic store refuses (moby image.NewFromJSON), and a manifest followed
+// by a second JSON value, which the containerd store refuses (containerd
+// core/images/image.go). The preflight refuses each before any load
+// request, on both stores.
+func TestLoadImageRawPreflight(t *testing.T) {
+	dropRootFS := func(t *testing.T, b []byte) []byte {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		delete(m, "rootfs")
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// A second rootfs member, null, after the config's own: Go keeps the
+	// first one's diff IDs in a value field, and moby's pointer is nil.
+	nullRootFS := func(_ *testing.T, b []byte) []byte {
+		return append(bytes.TrimSuffix(bytes.TrimSpace(b), []byte("}")), `,"rootfs":null}`...)
+	}
+	for _, tc := range []struct {
+		name           string
+		layers         int
+		config         func(*testing.T, []byte) []byte
+		manifestSuffix string
+		wantErr        string
+	}{
+		{name: "layerless config with no rootfs", layers: 0, config: dropRootFS, wantErr: "no rootfs"},
+		{name: "layerless config with a null rootfs", layers: 0, config: nullRootFS, wantErr: "no rootfs"},
+		{name: "layered config whose last rootfs is null", layers: 2, config: nullRootFS, wantErr: "no rootfs"},
+		{name: "second JSON value after the manifest", layers: 2, manifestSuffix: "\n{}", wantErr: "manifest is not a single JSON document"},
+	} {
+		for _, store := range stores {
+			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
+				repo, serve := rawManifestRepo(t)
+				rawConfig, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+				var cfg ggcrv1.ConfigFile
+				if err := json.Unmarshal(rawConfig.b, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				layers = layers[:tc.layers]
+				cfg.RootFS.DiffIDs = slices.Clip(cfg.RootFS.DiffIDs[:tc.layers])
+				b, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.config != nil {
+					b = tc.config(t, b)
+				}
+				config := newRawBlob(t, "sha256", types.OCIConfigJSON, b)
+				desc := pushRawImageSuffix(t, repo, serve, tc.manifestSuffix, config, layers...)
+				ref := repo.Digest(desc.Digest.String())
+				d := &fakeDaemon{arch: "amd64", store: store}
+				cli := fakeDaemonClient(t, d)
+
+				err = loadImage(t.Context(), cli, ref)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "can't be loaded over ssh") {
+					t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+				}
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0: no load starts for an image a store refuses", d.loadRequests)
+				}
+			})
+		}
+	}
+}
+
+// TestLoadImageRegistryGuard checks the transport a load reads through
+// (registryGuard). A load sends nothing over plain HTTP to a registry that
+// is not on a loopback address, its credentials least of all: not when
+// HTTPS fails and go-containerregistry falls back to HTTP for a private
+// address, not to a token realm on plain HTTP, and not after a redirect to
+// plain HTTP. And it stops a registry that redirects to itself after
+// maxRedirects. Every connection the load's transport opens reaches this
+// test's servers, whatever its address: a plain one plainSrv, which records
+// what it receives and asks for basic credentials, and a TLS one the case's
+// registry, if it has one.
+func TestLoadImageRegistryGuard(t *testing.T) {
+	const host = "10.255.0.1:5000" // RFC 1918, so go-containerregistry tries HTTP when HTTPS fails
+	// requireBasic answers 401 with a basic challenge unless r has basic
+	// credentials, and reports whether it did.
+	requireBasic := func(w http.ResponseWriter, r *http.Request) bool {
+		if _, _, ok := r.BasicAuth(); ok {
+			return false
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="imagetest"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		return true
+	}
+	for _, tc := range []struct {
+		name     string
+		registry http.HandlerFunc // over HTTPS; nil when HTTPS connections fail
+		wantErr  string           // empty for any error
+	}{
+		{name: "registry only on plain HTTP", wantErr: "plain HTTP"},
+		// go-containerregistry refuses this realm itself, before any request.
+		{name: "token realm on plain HTTP", registry: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="http://`+host+`/token",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		// A redirect to plain HTTP on the registry's own host is sent over
+		// HTTPS (go-containerregistry's schemeTransport), so this one goes
+		// to another host.
+		{name: "redirect to plain HTTP", wantErr: "plain HTTP", registry: func(w http.ResponseWriter, r *http.Request) {
+			if requireBasic(w, r) || r.URL.Path == "/v2/" {
+				return
+			}
+			http.Redirect(w, r, "http://blobs.example.com"+r.URL.Path, http.StatusTemporaryRedirect)
+		}},
+		{name: "redirect loop", wantErr: fmt.Sprintf("stopped after %d redirects", maxRedirects), registry: func(w http.ResponseWriter, r *http.Request) {
+			if requireBasic(w, r) || r.URL.Path == "/v2/" {
+				return
+			}
+			http.Redirect(w, r, "https://"+host+r.URL.Path, http.StatusTemporaryRedirect)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var plain []string
+			plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseForm()
+				mu.Lock()
+				plain = append(plain, fmt.Sprintf("%s %s authorization=%t password=%t", r.Method, r.URL.Path, r.Header.Get("Authorization") != "", r.Form.Get("password") != ""))
+				mu.Unlock()
+				if !requireBasic(w, r) {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(plainSrv.Close)
+			// tlsHits counts the registry's requests. Past 50 it stops
+			// redirecting, so a broken limit fails the count below instead
+			// of growing without end.
+			var tlsHits atomic.Int32
+			tlsAddr := ""
+			if tc.registry != nil {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tlsHits.Add(1) > 50 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					tc.registry(w, r)
+				}))
+				t.Cleanup(srv.Close)
+				tlsAddr = srv.Listener.Addr().String()
+			}
+			orig := registryTransport
+			t.Cleanup(func() { registryTransport = orig })
+			var dialer net.Dialer
+			registryTransport = &http.Transport{
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, plainSrv.Listener.Addr().String())
+				},
+				DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					if tlsAddr == "" {
+						return nil, errors.New("this registry serves no HTTPS")
+					}
+					d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own server
+					return d.DialContext(ctx, network, tlsAddr)
+				},
+			}
+			ref, err := name.ParseReference(host + "/imagetest/gpu-image:latest")
+			if err != nil {
+				t.Fatal(err)
+			}
+			kc := registryKeychain{registry: host, auth: &authn.Basic{Username: "user", Password: "secret"}}
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+			cli := fakeDaemonClient(t, d)
+
+			err = loadImage(t.Context(), cli, ref, remote.WithAuthFromKeychain(kc))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(plain) != 0 {
+				t.Errorf("the plain HTTP server received %q, want nothing", plain)
+			}
+			// The ping, the first request, and one for each redirect followed.
+			if n := tlsHits.Load(); n > 2+maxRedirects {
+				t.Errorf("the registry received %d requests, want at most %d", n, 2+maxRedirects)
+			}
+			if d.loadRequests != 0 {
+				t.Errorf("load requests = %d, want 0", d.loadRequests)
+			}
+		})
 	}
 }
 

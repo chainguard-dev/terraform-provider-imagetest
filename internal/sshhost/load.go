@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptrace"
 	"slices"
 	"strings"
@@ -99,6 +100,9 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, ropt
 	if err != nil {
 		return err
 	}
+	if err := checkManifest(img); err != nil {
+		return fmt.Errorf("%s can't be loaded over ssh: %w", ref, err)
+	}
 	if err := checkConfig(img); err != nil {
 		return fmt.Errorf("%s can't be loaded over ssh: %w", ref, err)
 	}
@@ -183,10 +187,67 @@ func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, 
 	return p, nil
 }
 
+// registryTransport carries a load's registry reads, under registryGuard.
+// Tests replace it to reach their registries at other addresses.
+var registryTransport http.RoundTripper = remote.DefaultTransport
+
+// maxRedirects is how many redirects one registry request may follow, as
+// net/http allows by default.
+const maxRedirects = 10
+
+// registryGuard sends a registry request through inner, and refuses it
+// instead in two cases. Every request of a read, token requests and each
+// redirect included, passes through here.
+//   - Plain HTTP to a host that is not loopback. go-containerregistry falls
+//     back to HTTP for a registry on a private (RFC 1918) address when HTTPS
+//     fails, and its basic and token transports then send the caller's
+//     credentials in the clear. Docker pulls over HTTP only from a loopback
+//     registry or one configured as insecure (moby
+//     daemon/pkg/registry/config.go), and a load stands in for the host's own
+//     pull, so it reads only what that pull could by default.
+//   - A redirect past maxRedirects. go-containerregistry's redirect check
+//     (checkRedirectSSRF) replaces net/http's limit and allows any number of
+//     redirects to the registry's own host, so a registry that redirects to
+//     itself would hold the load, and every request of the chain, in memory
+//     for as long as its context lasts.
+type registryGuard struct{ inner http.RoundTripper }
+
+func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
+	refuse := func(err error) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
+		return refuse(fmt.Errorf("refusing %s over plain HTTP: a load reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", req.URL.Redacted()))
+	}
+	// net/http sets Response on each redirect's request to the response that
+	// redirected it, whose Request is the hop before.
+	hops := 0
+	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
+		hops++
+	}
+	if hops > maxRedirects {
+		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", req.URL.Redacted(), maxRedirects))
+	}
+	return g.inner.RoundTrip(req)
+}
+
+// isLoopback reports whether host is localhost or a loopback address.
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // remoteImage reads ref from its registry with ropts, the provider's
 // registry options (Host.RemoteOptions), or authn.DefaultKeychain alone
-// when there are none. ctx is added last, so it bounds every read whatever
-// ropts holds. For an index it selects the image for platform (see
+// when there are none. The transport (registryGuard over
+// registryTransport) and ctx are added last, so they hold for every read
+// whatever ropts holds. For an index it selects the image for platform (see
 // imageFromIndex), not with remote.WithPlatform: that takes the first
 // child whose OS and architecture match, whatever its variant. A single
 // image is checked the same way, by its config (see configMatches), so an
@@ -197,7 +258,7 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 	if len(opts) == 0 {
 		opts = []remote.Option{remote.WithAuthFromKeychain(authn.DefaultKeychain)}
 	}
-	desc, err := remote.Get(ref, append(opts, remote.WithContext(ctx))...)
+	desc, err := remote.Get(ref, append(opts, remote.WithTransport(registryGuard{inner: registryTransport}), remote.WithContext(ctx))...)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}
@@ -328,6 +389,25 @@ func isRunnable(img ggcrv1.Image) error {
 	}
 }
 
+// checkManifest returns nil if img's manifest is one JSON document, with
+// nothing after it, and otherwise an error. The archive carries the
+// registry's manifest as it is, and the containerd store parses it whole
+// (json.Unmarshal, containerd core/images/image.go), but only once the
+// daemon has read the archive. go-containerregistry's Manifest decodes only
+// the first JSON value, so a manifest followed by another value passes
+// every other check here.
+func checkManifest(img ggcrv1.Image) error {
+	raw, err := img.RawManifest()
+	if err != nil {
+		return fmt.Errorf("reading the image manifest: %w", err)
+	}
+	var m ggcrv1.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("its manifest is not a single JSON document, which Docker's image load requires: %w", err)
+	}
+	return nil
+}
+
 // checkConfig returns nil if img's config is one JSON document, with
 // nothing after it, that lists one diff ID for each layer img's manifest
 // names, and otherwise an error saying which it is not. Both image stores
@@ -342,8 +422,12 @@ func isRunnable(img ggcrv1.Image) error {
 //
 // go-containerregistry's ConfigFile decodes only the config's first JSON
 // value, so a config followed by another value passes configMatches and
-// checkDigests; this reads the raw config instead. A layerless image, with
-// no diff IDs, is loadable.
+// checkDigests; this reads the raw config instead. The config must have a
+// rootfs, null or missing refused, whatever its layers: the classic store
+// decodes rootfs into a pointer and refuses a nil one (moby image.NewFromJSON),
+// and Go leaves a value field as it was on null, so a later "rootfs": null
+// would otherwise keep an earlier rootfs's diff IDs here. A layerless image,
+// with a rootfs that lists no diff IDs, is loadable.
 func checkConfig(img ggcrv1.Image) error {
 	raw, err := img.RawConfigFile()
 	if err != nil {
@@ -353,11 +437,20 @@ func checkConfig(img ggcrv1.Image) error {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return fmt.Errorf("its config is not a single JSON document, which Docker's image load requires: %w", err)
 	}
+	var root struct {
+		RootFS *ggcrv1.RootFS `json:"rootfs"`
+	}
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return fmt.Errorf("reading the image config's rootfs: %w", err)
+	}
+	if root.RootFS == nil {
+		return errors.New("its config has no rootfs, or a null one, which Docker's classic image store refuses")
+	}
 	m, err := img.Manifest()
 	if err != nil {
 		return fmt.Errorf("reading the image manifest: %w", err)
 	}
-	if layers, diffIDs := len(m.Layers), len(cfg.RootFS.DiffIDs); layers != diffIDs {
+	if layers, diffIDs := len(m.Layers), len(root.RootFS.DiffIDs); layers != diffIDs {
 		return fmt.Errorf("its manifest names %d layers but its config lists %d diff IDs, and Docker's image load requires one diff ID for each layer", layers, diffIDs)
 	}
 	return nil
