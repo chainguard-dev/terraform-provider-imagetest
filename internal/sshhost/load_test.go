@@ -2072,6 +2072,25 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
+		// A token realm redirecting off HTTPS with a path-only Location,
+		// which go-containerregistry's realm check would quote whole.
+		{name: "token realm redirect to a path-only plain HTTP URL", wantErr: "only over HTTPS", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Header().Set("Location", "http:/token"+presigned)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		// A token service's 200 with an error that repeats the realm's
+		// signed query in a path-only form.
+		{name: "token 200 error repeating the realm query", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				_, _ = fmt.Fprintf(w, `{"error":"denied %s"}`, r.URL.RequestURI())
+				return
+			}
+			bearer(w, "/token"+presigned)
+		}},
 		// A token service's 200 without a token, but with a refresh token,
 		// which go-containerregistry would quote whole in its error.
 		{name: "OAuth token response without a token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {

@@ -286,9 +286,21 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// error that doesn't repeat it.
 	if isFollowedRedirect(resp.StatusCode) {
 		if loc := resp.Header.Get("Location"); loc != "" {
-			if _, perr := req.URL.Parse(loc); perr != nil {
+			next, perr := req.URL.Parse(loc)
+			if perr != nil {
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("refusing the redirect from %s: its Location header is not a valid URL", guardOrigin(req.URL))
+			}
+			// go-containerregistry's realm redirect check refuses a
+			// redirect off HTTPS before this guard sees the next request,
+			// and its error quotes the raw Location, whose query a
+			// path-only form ("http:/token?sig=...") carries past
+			// redactURLQueries. So a redirect this guard would refuse
+			// anyway, to plain HTTP off loopback or to another scheme, is
+			// refused at the response offering it.
+			if next.Scheme != "https" && (next.Scheme != "http" || !isLoopback(next.Hostname())) {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("refusing the redirect from %s to %s: a load reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
 			}
 			// The redirect check of the client that sent req (net/http's
 			// default, or go-containerregistry's realm check) refuses the
@@ -575,6 +587,15 @@ func (e *redactedError) Unwrap() error { return e.err }
 // only. A refused request can be a redirect to a presigned blob URL, whose
 // query carries a signature that URL.Redacted keeps, and net/http and
 // go-containerregistry put the guard's error, unredacted, into the error
+// redirectTarget names a redirect's destination for an error: its scheme,
+// and plain HTTP's origin, but never its path or query.
+func redirectTarget(u *url.URL) string {
+	if strings.EqualFold(u.Scheme, "http") && u.Host != "" {
+		return "plain HTTP at " + guardOrigin(u)
+	}
+	return fmt.Sprintf("a %q URL", strings.ToLower(u.Scheme))
+}
+
 // the load returns and Terraform shows.
 func guardOrigin(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
@@ -1111,9 +1132,13 @@ func configMatches(img ggcrv1.Image, platform ocispec.Platform) error {
 	return nil
 }
 
-// maxConfigBytes is the largest image config a load reads. An image's
+// maxConfigBytes is the largest image config blob a load reads. An image's
 // config is a few kilobytes, its history and labels included; tests lower
-// this.
+// this. It bounds the config read from the registry, not a config embedded
+// in the manifest's config descriptor (its data member), which
+// go-containerregistry decodes with the manifest; the manifest read's own
+// cap bounds that, and checkConfigSize still refuses a manifest that gives
+// its config a size over this one before anything is sent.
 var maxConfigBytes int64 = 8 << 20
 
 // checkConfigSize returns an error if img's manifest gives its config a
