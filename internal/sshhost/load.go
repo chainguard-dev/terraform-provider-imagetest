@@ -28,6 +28,7 @@ import (
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/registrytransport"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
@@ -208,8 +209,11 @@ func daemonPlatform(ctx context.Context, cli *client.Client) (ocispec.Platform, 
 }
 
 // registryTransport carries a load's registry reads, under registryGuard.
+// Like the provider's shared transport, it dials plain HTTP only to an
+// address that is loopback once resolved (registrytransport.New), so the
+// "localhost" that registryGuard lets through cannot be dialed off the host.
 // Tests replace it to reach their registries at other addresses.
-var registryTransport http.RoundTripper = remote.DefaultTransport
+var registryTransport = registrytransport.New()
 
 // maxRedirects is net/http's default redirect limit: it refuses the 10th
 // redirect, so it follows at most 9.

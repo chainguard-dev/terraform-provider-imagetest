@@ -16,6 +16,7 @@ import (
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/registrytransport"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -52,7 +53,11 @@ var sharedGoogleKeychain = &googleKeychain{}
 func newStoreKeychain() authn.Keychain { return providerKeychain(sharedGoogleKeychain) }
 
 func NewProviderStore(repo name.Repository) (*ProviderStore, error) {
-	kc := newStoreKeychain()
+	return newProviderStore(repo, newStoreKeychain())
+}
+
+// newProviderStore is NewProviderStore reading registries with kc.
+func newProviderStore(repo name.Repository, kc authn.Keychain) (*ProviderStore, error) {
 	ropts := newRegistryOptions(kc)
 
 	pusher, err := remote.NewPusher(ropts...)
@@ -101,8 +106,14 @@ func (s *ProviderStore) Encode(components ...string) (string, error) {
 // userAgent is the user agent of every registry request the provider sends.
 const userAgent = "terraform-provider-imagetest"
 
+// registryTransport carries every request of the shared pusher and puller.
+// It sends plain HTTP only to a loopback address (see registrytransport.New),
+// so bundling, publishing and test image reads never send a registry
+// credential in the clear.
+var registryTransport = registrytransport.New()
+
 // newRegistryOptions are the provider's registry options before the shared
-// pusher and puller are added: its keychain and user agent. The ssh
+// pusher and puller are added: its keychain, user agent and transport. The ssh
 // driver's load_images_over_ssh reads with the same keychain and user agent
 // (sshhost.Registry), but not through the shared puller: a load holds a
 // pull slot for each layer's whole transfer, at the SSH tunnel's speed, and
@@ -112,6 +123,7 @@ func newRegistryOptions(kc authn.Keychain) []remote.Option {
 	return []remote.Option{
 		remote.WithAuthFromKeychain(kc),
 		remote.WithUserAgent(userAgent),
+		remote.WithTransport(registryTransport),
 	}
 }
 

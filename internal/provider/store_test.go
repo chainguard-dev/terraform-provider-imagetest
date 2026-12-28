@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -280,4 +281,52 @@ type stallingAuth struct{ release chan struct{} }
 func (s stallingAuth) Authorization() (*authn.AuthConfig, error) {
 	<-s.release
 	return &authn.AuthConfig{Username: "oauth2accesstoken", Password: "token"}, nil
+}
+
+// TestRegistryOptionsRefusePlainHTTPOffLoopback reads a registry marked
+// insecure, so go-containerregistry would fall back to plain HTTP, at an
+// address of this machine that is not loopback, with the shared registry
+// options. The read must fail before the registry sees a plain HTTP
+// request, which would carry the caller's credentials in the clear.
+func TestRegistryOptionsRefusePlainHTTPOffLoopback(t *testing.T) {
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	var ip net.IP
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() && !n.IP.IsLinkLocalUnicast() {
+			ip = n.IP
+			break
+		}
+	}
+	if ip == nil {
+		t.Skip("no non-loopback IPv4 address to listen on")
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(ip.String(), "0"))
+	if err != nil {
+		t.Skipf("listening on %s: %v", ip, err)
+	}
+	// go-containerregistry tries HTTPS first, and that handshake reaches
+	// the listener; no plain HTTP request may.
+	var reqs atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reqs.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	_ = srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	ref, err := name.ParseReference(l.Addr().String()+"/private/image:latest", name.Insecure)
+	require.NoError(t, err)
+	kc := registryKeychainFor(ref.Context().RegistryStr())
+	_, err = remote.Get(ref, append(newRegistryOptions(kc), remote.WithContext(t.Context()))...)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "only to a loopback address")
+	assert.Zero(t, reqs.Load(), "the registry received a request over plain HTTP")
+}
+
+// registryKeychainFor resolves registry to a basic credential.
+func registryKeychainFor(registry string) authn.Keychain {
+	return registryKeychain{registry: registry, auth: &authn.Basic{Username: "u", Password: "p"}}
 }
