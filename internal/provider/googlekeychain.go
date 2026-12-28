@@ -17,9 +17,13 @@ import (
 )
 
 // googleKeychain is google.Keychain with every token request bounded. Like
-// google.Keychain, it answers only for Google's registries, and builds its
-// authenticator once per process, with the context of the first resolve:
-// Application Default Credentials if there are any, otherwise gcloud.
+// google.Keychain, it answers only for Google's registries, with
+// Application Default Credentials if there are any, otherwise gcloud, and
+// keeps the authenticator it finds for the process, built with the context
+// of the resolve that found it. Unlike google.Keychain, it keeps no
+// failure: a resolve that finds no credential, gcloud timing out on a slow
+// token endpoint say, answers Anonymous, and the next resolve tries again.
+// Concurrent resolves share one attempt.
 //   - ADC's token requests use the context's oauth2.HTTPClient, which
 //     providerKeychain gives a googleTokenTimeout (see detachedKeychain).
 //   - google.Keychain's gcloud fallback runs gcloud under the first
@@ -27,8 +31,9 @@ import (
 //     Here, each run of gcloud, the first and every refresh, gets
 //     googleTokenTimeout of its own (gcloudTokenSource).
 type googleKeychain struct {
-	once sync.Once
-	auth authn.Authenticator
+	mu       sync.Mutex
+	auth     authn.Authenticator // the credential found, nil until one is
+	inflight *googleResolve      // the attempt under way, if any
 
 	gcloudBin string        // "gcloud" when empty; tests replace it
 	timeout   time.Duration // googleTokenTimeout when zero; tests shorten it
@@ -42,8 +47,40 @@ func (g *googleKeychain) ResolveContext(ctx context.Context, r authn.Resource) (
 	if !isGoogleRegistry(r.RegistryStr()) {
 		return authn.Anonymous, nil
 	}
-	g.once.Do(func() { g.auth = g.resolve(ctx) })
-	return g.auth, nil
+	g.mu.Lock()
+	if auth := g.auth; auth != nil {
+		g.mu.Unlock()
+		return auth, nil
+	}
+	if call := g.inflight; call != nil {
+		g.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.auth, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &googleResolve{done: make(chan struct{})}
+	g.inflight = call
+	g.mu.Unlock()
+
+	call.auth = g.resolve(ctx)
+	g.mu.Lock()
+	if call.auth != authn.Anonymous {
+		g.auth = call.auth
+	}
+	g.inflight = nil
+	g.mu.Unlock()
+	close(call.done)
+	return call.auth, nil
+}
+
+// googleResolve is one attempt of googleKeychain's to find a credential,
+// which concurrent resolves wait for.
+type googleResolve struct {
+	done chan struct{} // closed once auth is set
+	auth authn.Authenticator
 }
 
 // resolve returns ADC's authenticator, else gcloud's, else Anonymous, as
