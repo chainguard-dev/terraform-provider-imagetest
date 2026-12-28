@@ -302,6 +302,12 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("refusing the redirect from %s to %s: a load reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
 			}
+			// A hostless target ("https:/bucket/key?sig=...") fails in
+			// net/http with an error that quotes it, past redactURLQueries.
+			if next.Hostname() == "" {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("refusing the redirect from %s: its Location has no host", guardOrigin(req.URL))
+			}
 			// The redirect check of the client that sent req (net/http's
 			// default, or go-containerregistry's realm check) refuses the
 			// maxRedirects-th redirect before that request reaches here,
@@ -434,9 +440,16 @@ func hasToken(raw []byte) bool {
 // withheldTokenBody replaces the body of a token exchange's failure.
 const withheldTokenBody = "(token response body withheld: a token service's error can repeat the credential it was sent)"
 
-// errorCode matches a registry error code, as the distribution spec's
-// error codes are written (DENIED, UNAUTHORIZED).
-var errorCode = regexp.MustCompile(`^[A-Z][A-Z_]{0,63}$`)
+// registryErrorCodes are the distribution spec's error codes, the only
+// ones a withheld token error keeps: any other text a token service puts in
+// a code could be the credential it echoes.
+var registryErrorCodes = map[string]bool{
+	"BLOB_UNKNOWN": true, "BLOB_UPLOAD_INVALID": true, "BLOB_UPLOAD_UNKNOWN": true,
+	"DIGEST_INVALID": true, "MANIFEST_BLOB_UNKNOWN": true, "MANIFEST_INVALID": true,
+	"MANIFEST_UNKNOWN": true, "NAME_INVALID": true, "NAME_UNKNOWN": true,
+	"SIZE_INVALID": true, "UNAUTHORIZED": true, "DENIED": true, "UNSUPPORTED": true,
+	"TOOMANYREQUESTS": true,
+}
 
 // withheldTokenError returns the body and content type that replace a
 // token exchange's error body raw. A registry error document keeps each
@@ -460,7 +473,7 @@ func withheldTokenError(raw []byte) (string, string) {
 		Errors []safeError `json:"errors"`
 	}{}
 	for _, e := range doc.Errors {
-		if !errorCode.MatchString(e.Code) {
+		if !registryErrorCodes[e.Code] {
 			return withheldTokenBody, "text/plain; charset=utf-8"
 		}
 		out.Errors = append(out.Errors, safeError{Code: e.Code, Message: "(message withheld)"})

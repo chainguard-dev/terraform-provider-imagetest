@@ -2082,6 +2082,25 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
+		// A redirect whose Location has a scheme but no host, which
+		// net/http's error would quote, query and all.
+		{name: "hostless HTTPS redirect", wantErr: "has no host", registry: func(w http.ResponseWriter, r *http.Request) {
+			if requireBasic(w, r) || r.URL.Path == "/v2/" {
+				return
+			}
+			w.Header().Set("Location", "https:/bucket/key"+presigned)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}},
+		// A token error whose code isn't a registry error code is withheld
+		// whole: the code could be the echoed credential.
+		{name: "token error with an unknown code", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"errors":[{"code":"placeholder-refresh-token"},{"code":"DENIED"}]}`)
+				return
+			}
+			bearer(w, "/token")
+		}},
 		// A token service's 200 with an error that repeats the realm's
 		// signed query in a path-only form.
 		{name: "token 200 error repeating the realm query", registry: func(w http.ResponseWriter, r *http.Request) {
