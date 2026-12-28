@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -239,54 +240,214 @@ const maxRedirects = 10
 // 200 OK with a token (tokenResponse); an error keeps only its codes, since
 // a token service's body can repeat the refresh token it was sent.
 //
-// issued holds the tokens token exchanges sent with no credential returned
-// during the guard's reads (see anonymousTokens); nil records none.
+// crossHost follows the bearer tokens go-containerregistry gets for a
+// registry a read was redirected to (see crossHostTokens); nil follows none.
 type registryGuard struct {
-	inner  http.RoundTripper
-	issued *anonymousTokens
+	inner     http.RoundTripper
+	crossHost *crossHostTokens
 }
 
-// anonymousTokens are bearer tokens a token service issued to an exchange
-// that carried no credential: go-containerregistry's per-host exchange for
-// a registry a read was redirected to (handleCrossHostChallenge), which
-// sends no Authorization header. Such a token holds no credential of the
-// caller's, so the redirect check lets it reach that other authority.
-type anonymousTokens struct {
-	mu     sync.Mutex
-	tokens map[string]bool
+// crossHostTokens lets a redirected read carry the token its destination's
+// own challenge asked for, and no other. go-containerregistry answers a
+// Bearer challenge from a registry a read was redirected to
+// (handleCrossHostChallenge) with an exchange at that challenge's realm
+// that carries no credential, then resends that one request with the token
+// the exchange returned, through its retry transport, which can send it
+// again after a 5xx or 429. The guard sees these in turn: the redirected
+// request's 401 (challenged records the exchange URL the client builds from
+// it, with the request's authority), the exchange (issued grants the token
+// to every authority that named that exchange URL, if the exchange carried
+// no credential), and the retries (granted lets the token through to an
+// authority it was granted to).
+//
+// A token is granted only to an authority other than the registry's whose
+// own challenge named the exact exchange that issued it, so a token the
+// registry's own realm issued, a signed realm's say, is never let past the
+// redirect check; and an exchange can't tell which of several challenges
+// naming its realm it answers, so it answers all of them, each of which
+// asked for a token from that realm with no credential. Records are kept
+// until maxCrossHostTokens newer ones push them out, so a load may make any
+// number of such exchanges, and only one whose retry trails by more than
+// that many others is refused.
+type crossHostTokens struct {
+	mu         sync.Mutex
+	challenges []crossHostGrant
+	grants     []crossHostGrant
 }
 
-// maxAnonymousTokens bounds how many tokens one guard records.
-const maxAnonymousTokens = 64
+// crossHostGrant is a challenge's exchange URL (challenges) or the token
+// its exchange returned (grants), with the authority the challenged
+// request was sent to.
+type crossHostGrant struct {
+	key       string
+	origin    *url.URL
+	authority *url.URL
+}
 
-func (a *anonymousTokens) add(tok string) {
-	if a == nil || tok == "" {
+func (g crossHostGrant) matches(key string, req *http.Request) bool {
+	return g.key == key && sameOrigin(g.origin, req.URL) && sameAuthority(g.authority, sentAuthority(req))
+}
+
+// maxCrossHostTokens bounds the challenges and grants crossHostTokens keeps;
+// past it, the oldest is dropped.
+const maxCrossHostTokens = 64
+
+// appendBounded adds g to list, moving an equal record to the end in place
+// of a second copy, and drops the oldest past maxCrossHostTokens.
+func appendBounded(list []crossHostGrant, g crossHostGrant) []crossHostGrant {
+	for i, o := range list {
+		if o.key == g.key && sameOrigin(o.origin, g.origin) && sameAuthority(o.authority, g.authority) {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) >= maxCrossHostTokens {
+		list = list[1:]
+	}
+	return append(list, g)
+}
+
+// challenged records the exchange go-containerregistry makes for each
+// Bearer challenge resp carries, when req is a redirected request with no
+// Authorization header to a host other than the registry's, as
+// handleCrossHostChallenge answers.
+func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
+	if c == nil || resp.StatusCode != http.StatusUnauthorized || req.Header.Get("Authorization") != "" {
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.tokens == nil {
-		a.tokens = map[string]bool{}
+	first := firstRequest(req)
+	if first == req || sameAuthority(first.URL, req.URL) || sameAuthority(first.URL, sentAuthority(req)) {
+		return
 	}
-	if len(a.tokens) < maxAnonymousTokens {
-		a.tokens[tok] = true
+	for _, h := range resp.Header.Values("WWW-Authenticate") {
+		scheme, params := parseChallenge(h)
+		realm, ok := params["realm"]
+		if scheme != "bearer" || !ok {
+			continue
+		}
+		key, ok := exchangeURL(realm, params["scope"], params["service"])
+		if !ok {
+			continue
+		}
+		c.mu.Lock()
+		c.challenges = appendBounded(c.challenges, crossHostGrant{key: key, origin: req.URL, authority: sentAuthority(req)})
+		c.mu.Unlock()
 	}
 }
 
-// carries reports whether req's Authorization header is exactly a Bearer
-// header for one of a's tokens.
-func (a *anonymousTokens) carries(req *http.Request) bool {
-	if a == nil {
+// issued grants tok, returned to the token exchange req, to every
+// authority whose challenge named req's exchange URL, when req's chain
+// carried no credential (anonymousExchange).
+func (c *crossHostTokens) issued(req *http.Request, tok string) {
+	if c == nil || !anonymousExchange(req) {
+		return
+	}
+	key := firstRequest(req).URL.String()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ch := range c.challenges {
+		if ch.key == key {
+			c.grants = appendBounded(c.grants, crossHostGrant{key: tok, origin: ch.origin, authority: ch.authority})
+		}
+	}
+}
+
+// granted reports whether req's Authorization header is exactly a Bearer
+// header for a token granted to req's origin and Host authority.
+func (c *crossHostTokens) granted(req *http.Request) bool {
+	if c == nil {
 		return false
 	}
 	vals := req.Header.Values("Authorization")
 	tok, ok := strings.CutPrefix(strings.Join(vals, ""), "Bearer ")
-	if len(vals) != 1 || !ok {
+	if len(vals) != 1 || !ok || tok == "" {
 		return false
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.tokens[tok]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, g := range c.grants {
+		if g.matches(tok, req) {
+			return true
+		}
+	}
+	return false
+}
+
+// exchangeURL returns the URL of the token GET go-containerregistry sends
+// for a Bearer challenge (fromChallenge, then refreshBasic): the realm with
+// scope and service set in its query.
+func exchangeURL(realm, scope, service string) (string, bool) {
+	u, err := url.Parse(realm)
+	if err != nil {
+		return "", false
+	}
+	v := u.Query()
+	v["scope"] = []string{scope}
+	v.Set("service", service)
+	u.RawQuery = v.Encode()
+	// http.NewRequest parses the string again; key on that form.
+	u, err = url.Parse(u.String())
+	if err != nil {
+		return "", false
+	}
+	return u.String(), true
+}
+
+// parseChallenge returns a WWW-Authenticate value's scheme, lower-cased,
+// and its parameters, keys lower-cased, as go-containerregistry's
+// authchallenge parses them.
+func parseChallenge(h string) (string, map[string]string) {
+	params := map[string]string{}
+	scheme, s := challengeToken(h)
+	if scheme == "" {
+		return "", params
+	}
+	s = "," + strings.TrimLeft(s, " \t\r\n")
+	for strings.HasPrefix(s, ",") {
+		var k, v string
+		k, s = challengeToken(strings.TrimLeft(s[1:], " \t\r\n"))
+		if k == "" || !strings.HasPrefix(s, "=") {
+			break
+		}
+		v, s = challengeValue(s[1:])
+		if v == "" {
+			break
+		}
+		params[strings.ToLower(k)] = v
+		s = strings.TrimLeft(s, " \t\r\n")
+	}
+	return strings.ToLower(scheme), params
+}
+
+func challengeToken(s string) (string, string) {
+	i := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c <= 31 || c >= 127 || strings.IndexByte(" \t\"(),/:;<=>?@[]\\{}", c) >= 0 {
+			break
+		}
+	}
+	return s[:i], s[i:]
+}
+
+func challengeValue(s string) (string, string) {
+	if !strings.HasPrefix(s, `"`) {
+		return challengeToken(s)
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			return b.String(), s[i+1:]
+		case '\\':
+			i++
+			if i == len(s) {
+				return "", ""
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return "", ""
 }
 
 func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -335,12 +496,13 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// chain's first request went to: a hop back to the registry from a CDN
 	// keeps working. A realm the registry's challenge names directly (not a
 	// redirect) is the registry's choice, and out of this check's scope.
-	// A token an anonymous exchange issued (see anonymousTokens) carries no
-	// credential: go-containerregistry gets one for a registry a read was
-	// redirected to, from that registry's own challenge, and the redirected
-	// request is resent with it.
-	if first := firstRequest(req); first != req && req.Header.Get("Authorization") != "" && !g.issued.carries(req) &&
-		(!sameOrigin(first.URL, req.URL) || !sameAuthority(sentAuthority(first), sentAuthority(req))) {
+	// The one exception is the token go-containerregistry got for a
+	// registry the read was redirected to, from that registry's own
+	// challenge, granted to that authority for its retries (see
+	// crossHostTokens).
+	if first := firstRequest(req); first != req && req.Header.Get("Authorization") != "" &&
+		(!sameOrigin(first.URL, req.URL) || !sameAuthority(sentAuthority(first), sentAuthority(req))) &&
+		!g.crossHost.granted(req) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would send the registry's Authorization header to another authority", guardOrigin(first.URL), guardOrigin(req.URL)))
 	}
 	// net/http sets Referer on each redirect's request to the URL before
@@ -357,6 +519,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return resp, err
 	}
+	g.crossHost.challenged(req, resp)
 	// net/http follows a redirect by parsing its Location against the
 	// request's URL, and quotes the raw Location in the error when that
 	// fails. A malformed Location can carry a presigned query too, in a
@@ -423,7 +586,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// quotes its body, and a followed one's body is discarded anyway.
 	// replaceBody keeps the status and headers, Location included.
 	if isTokenRequest(req) {
-		return tokenResponse(req, resp, g.issued)
+		return tokenResponse(req, resp, g.crossHost)
 	}
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
@@ -484,7 +647,6 @@ func limitManifest(req *http.Request, resp *http.Response) (*http.Response, erro
 // for its size, so indexWalk can tell its own budget ran out.
 var errManifestTooLarge = errors.New("manifest over the read limit")
 
-// manifestLimitKey keys the context value withManifestLimit sets.
 type manifestLimitKey struct{}
 
 // withManifestLimit returns ctx with the manifest reads sent under it
@@ -576,9 +738,9 @@ const maxTokenResponseBytes = 1 << 20
 // refresh token of its own, which redactURLQueries can't see in a JSON field.
 // The status stays, so it still reaches the error.
 //
-// A token issued to an exchange sent with no credential (see
-// anonymousExchange) is added to issued.
-func tokenResponse(req *http.Request, resp *http.Response, issued *anonymousTokens) (*http.Response, error) {
+// A token is offered to crossHost, which grants it to a redirected
+// request's retry when it answers that request's challenge (issued).
+func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostTokens) (*http.Response, error) {
 	// A redirect net/http follows, its Location already checked: the body
 	// is discarded unread, so it is replaced unread, whatever its size.
 	if isFollowedRedirect(resp.StatusCode) && resp.Header.Get("Location") != "" {
@@ -605,9 +767,7 @@ func tokenResponse(req *http.Request, resp *http.Response, issued *anonymousToke
 		replaceBody(resp, "{}", "application/json")
 		return resp, nil
 	}
-	if anonymousExchange(req) {
-		issued.add(tok)
-	}
+	crossHost.issued(req, tok)
 	replaceBody(resp, string(raw), resp.Header.Get("Content-Type"))
 	return resp, nil
 }
@@ -944,7 +1104,7 @@ func (reg Registry) options(ctx context.Context) []remote.Option {
 	}
 	opts := []remote.Option{
 		remote.WithAuthFromKeychain(kc),
-		remote.WithTransport(registryGuard{inner: registryTransport, issued: &anonymousTokens{}}),
+		remote.WithTransport(registryGuard{inner: registryTransport, crossHost: &crossHostTokens{}}),
 		remote.WithContext(ctx),
 	}
 	if reg.UserAgent != "" {
@@ -1086,7 +1246,7 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform, walk *inde
 	for _, desc := range selectManifest(m.Manifests, platform) {
 		switch {
 		case desc.MediaType.IsImage():
-			child, err := walk.fetch(desc)
+			child, err := walk.fetch(idx, m.Manifests, desc)
 			if err != nil {
 				return nil, err
 			}
@@ -1114,7 +1274,7 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform, walk *inde
 			if walk.depth+1 > maxIndexDepth {
 				return nil, fmt.Errorf("refusing %s: it nests indexes more than %d deep", desc.Digest, maxIndexDepth)
 			}
-			d, err := walk.fetch(desc)
+			d, err := walk.fetch(idx, m.Manifests, desc)
 			if err != nil {
 				return nil, err
 			}
@@ -1179,21 +1339,67 @@ func (w *indexWalk) count(raw []byte) error {
 	return nil
 }
 
-// fetch reads the manifest want, an index's descriptor, by its digest, and
-// returns it with the media type it was served as (see
-// manifestMediaType). It refuses before the read once the walk has read
-// maxIndexManifests, and caps the read at the bytes left of maxIndexBytes.
+// indexChild is a child manifest the walk has read and checked, as
+// remote.Descriptor gives it.
+type indexChild interface {
+	Image() (ggcrv1.Image, error)
+	ImageIndex() (ggcrv1.ImageIndex, error)
+}
+
+// embeddedChild is a child whose manifest its index carries in the
+// descriptor's data member: the index's own lookup by digest reads it from
+// there, with the registry reading only its config and layers.
+type embeddedChild struct {
+	idx    ggcrv1.ImageIndex
+	digest ggcrv1.Hash
+}
+
+func (e embeddedChild) Image() (ggcrv1.Image, error)           { return e.idx.Image(e.digest) }
+func (e embeddedChild) ImageIndex() (ggcrv1.ImageIndex, error) { return e.idx.ImageIndex(e.digest) }
+
+// fetch returns the manifest want, a descriptor of idx, whose manifests
+// are listed, checked against the walk's limits and want's type (see
+// childType). A manifest want carries in its data member, as OCI lets a
+// descriptor embed its content, is checked against want's digest and size
+// and read from there, as go-containerregistry's own lookup does; any
+// other is read from the registry by its digest. The read is refused once
+// the walk has read maxIndexManifests, and capped at the bytes left of
+// maxIndexBytes.
+//
 // It refuses a manifest served as an index for an image descriptor, or the
 // other way round: go-containerregistry's idx.Image and idx.ImageIndex
 // look a digest up again by its first descriptor, and Descriptor.Image
 // selects from an index it was served with its own recursion, past the
 // walk's limits. Reading the selected descriptor here, an index that lists
 // one digest under two types, or a registry that serves another, gets no
-// further than this read.
-func (w *indexWalk) fetch(want ggcrv1.Descriptor) (*remote.Descriptor, error) {
+// further than this read. An embedded manifest is read through idx's
+// lookup by digest, which takes the first descriptor listing it, so it is
+// used only when that descriptor is want's type and embeds it too.
+func (w *indexWalk) fetch(idx ggcrv1.ImageIndex, listed []ggcrv1.Descriptor, want ggcrv1.Descriptor) (indexChild, error) {
 	left := maxIndexBytes - w.bytes
 	if w.manifests >= maxIndexManifests || left <= 0 {
 		return nil, errIndexLimit()
+	}
+	if want.Data != nil {
+		if err := verifyEmbedded(want); err != nil {
+			return nil, err
+		}
+		if err := w.count(want.Data); err != nil {
+			return nil, err
+		}
+		if _, err := childType(want, want.MediaType, want.Data); err != nil {
+			return nil, err
+		}
+		for _, d := range listed {
+			if d.Digest != want.Digest {
+				continue
+			}
+			if d.MediaType != want.MediaType || d.Data == nil {
+				return nil, fmt.Errorf("refusing %s: the index embeds it as %s, and lists it first as %s without its content", want.Digest, want.MediaType, d.MediaType)
+			}
+			break
+		}
+		return embeddedChild{idx: idx, digest: want.Digest}, nil
 	}
 	d, err := w.puller.Get(withManifestLimit(w.ctx, left), w.repo.Digest(want.Digest.String()))
 	if err != nil {
@@ -1205,15 +1411,53 @@ func (w *indexWalk) fetch(want ggcrv1.Descriptor) (*remote.Descriptor, error) {
 	if err := w.count(d.Manifest); err != nil {
 		return nil, err
 	}
-	mt, err := manifestMediaType(d.MediaType, d.Manifest)
+	mt, err := childType(want, d.MediaType, d.Manifest)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", want.Digest, err)
-	}
-	if mt.IsIndex() != want.MediaType.IsIndex() {
-		return nil, fmt.Errorf("refusing %s: the index lists it as %s, and the registry served it as %s", want.Digest, want.MediaType, mt)
+		return nil, err
 	}
 	d.MediaType = mt
 	return d, nil
+}
+
+// verifyEmbedded checks want's data member against its digest and size.
+func verifyEmbedded(want ggcrv1.Descriptor) error {
+	hasher, err := ggcrv1.Hasher(want.Digest.Algorithm)
+	if err != nil {
+		return fmt.Errorf("refusing %s: %w", want.Digest, err)
+	}
+	hasher.Write(want.Data)
+	h := ggcrv1.Hash{Algorithm: want.Digest.Algorithm, Hex: hex.EncodeToString(hasher.Sum(nil))}
+	if h != want.Digest || int64(len(want.Data)) != want.Size {
+		return fmt.Errorf("refusing %s: the content the index embeds for it is %s, %d bytes, and the descriptor says %d bytes", want.Digest, h, len(want.Data), want.Size)
+	}
+	return nil
+}
+
+// childType returns the media type of raw, the manifest of want served as
+// served (see manifestMediaType), or want's own type when served is no
+// manifest type and raw names none, as go-containerregistry's lookup takes
+// a child's type from its index. It refuses an index for an image
+// descriptor or the other way round.
+func childType(want ggcrv1.Descriptor, served types.MediaType, raw []byte) (types.MediaType, error) {
+	var doc struct {
+		MediaType types.MediaType `json:"mediaType"`
+	}
+	_ = json.Unmarshal(raw, &doc)
+	mt, err := manifestMediaType(served, raw)
+	if err != nil {
+		if doc.MediaType != "" || !isManifestType(want.MediaType) {
+			return "", fmt.Errorf("%s: %w", want.Digest, err)
+		}
+		mt = want.MediaType
+	}
+	if mt.IsIndex() != want.MediaType.IsIndex() || (isManifestType(doc.MediaType) && doc.MediaType.IsIndex() != want.MediaType.IsIndex()) {
+		got := mt
+		if mt.IsIndex() == want.MediaType.IsIndex() {
+			got = doc.MediaType
+		}
+		return "", fmt.Errorf("refusing %s: the index lists it as %s, and the registry served it as %s", want.Digest, want.MediaType, got)
+	}
+	return mt, nil
 }
 
 // selectManifest returns the descriptors of an index that may run on

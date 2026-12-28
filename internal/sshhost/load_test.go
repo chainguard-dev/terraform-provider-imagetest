@@ -3468,59 +3468,75 @@ func TestRegistryGuardCapsStreamedManifest(t *testing.T) {
 // authorized manifest read with a redirect to its own host under another
 // authority (https://registry.example:443), to which go-containerregistry
 // would send the registry's bearer token, and checks that pullImage
-// refuses the redirect before anything reaches that authority.
+// refuses the redirect before anything reaches that authority: with a
+// credentialed exchange, and with an empty keychain whose exchange carries
+// its credential in a signed realm's query instead.
 func TestPullImageBearerRedirectAuthority(t *testing.T) {
 	const regHost = "registry.example"
-	var redirected atomic.Int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Host != regHost:
-			redirected.Add(1)
-			w.WriteHeader(http.StatusNotFound)
-		case r.URL.Path == "/token":
-			_, _ = io.WriteString(w, `{"token":"placeholder-registry-token"}`)
-		case r.Header.Get("Authorization") != "Bearer placeholder-registry-token":
-			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+regHost+`/token",service="imagetest"`)
-			w.WriteHeader(http.StatusUnauthorized)
-		default:
-			http.Redirect(w, r, "https://"+regHost+":443"+r.URL.Path, http.StatusTemporaryRedirect)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	orig := registryTransport
-	t.Cleanup(func() { registryTransport = orig })
-	registryTransport = &http.Transport{
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			return nil, errors.New("this registry serves no plain HTTP")
-		},
-		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own server
-			return d.DialContext(ctx, network, srv.Listener.Addr().String())
-		},
-	}
-	ref, err := name.ParseReference(regHost + "/imagetest/image:latest")
-	if err != nil {
-		t.Fatal(err)
-	}
-	kc := registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}
-	d := &fakeDaemon{arch: "amd64", store: classicStore}
-	var logs bytes.Buffer
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	ctx = clog.WithLogger(ctx, clog.New(cancelOnWarn{Handler: slog.NewTextHandler(&logs, nil), cancel: cancel}))
-	h := &Host{LoadImagesOverSSH: true, Registry: Registry{Keychain: kc}}
-	err = h.pullImage(ctx, fakeDaemonClient(t, d), ref)
-	if err == nil || !strings.Contains(err.Error(), "Authorization header to another authority") {
-		t.Fatalf("pullImage() = %v, want the redirect refused", err)
-	}
-	if n := redirected.Load(); n != 0 {
-		t.Errorf("registry.example:443 received %d requests, want none", n)
-	}
-	if strings.Contains(err.Error(), "placeholder") || strings.Contains(logs.String(), "placeholder") {
-		t.Errorf("the pull's error or log carries the token: %v\n%s", err, logs.String())
-	}
-	if d.loadRequests != 0 {
-		t.Errorf("load requests = %d, want 0", d.loadRequests)
+	for _, tc := range []struct {
+		name  string
+		realm string
+		reg   Registry
+	}{
+		{name: "credentialed exchange", realm: "https://" + regHost + "/token", reg: Registry{Keychain: registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}}},
+		{name: "signed realm, empty keychain", realm: "https://" + regHost + "/token?signature=placeholder-signature"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var redirected atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Host != regHost:
+					redirected.Add(1)
+					w.WriteHeader(http.StatusNotFound)
+				case r.URL.Path == "/token":
+					if strings.Contains(tc.realm, "signature=") && r.URL.Query().Get("signature") != "placeholder-signature" {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					_, _ = io.WriteString(w, `{"token":"placeholder-registry-token"}`)
+				case r.Header.Get("Authorization") != "Bearer placeholder-registry-token":
+					w.Header().Set("WWW-Authenticate", `Bearer realm="`+tc.realm+`",service="imagetest"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				default:
+					http.Redirect(w, r, "https://"+regHost+":443"+r.URL.Path, http.StatusTemporaryRedirect)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			orig := registryTransport
+			t.Cleanup(func() { registryTransport = orig })
+			registryTransport = &http.Transport{
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, errors.New("this registry serves no plain HTTP")
+				},
+				DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own server
+					return d.DialContext(ctx, network, srv.Listener.Addr().String())
+				},
+			}
+			ref, err := name.ParseReference(regHost + "/imagetest/image:latest")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+			var logs bytes.Buffer
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = clog.WithLogger(ctx, clog.New(cancelOnWarn{Handler: slog.NewTextHandler(&logs, nil), cancel: cancel}))
+			h := &Host{LoadImagesOverSSH: true, Registry: tc.reg}
+			err = h.pullImage(ctx, fakeDaemonClient(t, d), ref)
+			if err == nil || !strings.Contains(err.Error(), "Authorization header to another authority") {
+				t.Fatalf("pullImage() = %v, want the redirect refused", err)
+			}
+			if n := redirected.Load(); n != 0 {
+				t.Errorf("registry.example:443 received %d requests, want none", n)
+			}
+			if strings.Contains(err.Error(), "placeholder") || strings.Contains(logs.String(), "placeholder") {
+				t.Errorf("the pull's error or log carries the token: %v\n%s", err, logs.String())
+			}
+			if d.loadRequests != 0 {
+				t.Errorf("load requests = %d, want 0", d.loadRequests)
+			}
+		})
 	}
 }
 
@@ -3646,14 +3662,19 @@ func TestRegistryGuardTokenBackToRegistry(t *testing.T) {
 	}
 }
 
-// TestRemoteGetRedirectedRegistryToken has a registry redirect an
-// authorized manifest read to a mirror that answers with its own bearer
-// challenge, and checks that the mirror gets the token its own anonymous
-// exchange issued, while the registry's token never reaches it.
+// TestRemoteGetRedirectedRegistryToken has a registry redirect authorized
+// manifest reads to a mirror that answers each with its own bearer
+// challenge, mints a fresh token for each exchange, and answers the first
+// read that carries one with a 503, and checks that, through one guard and
+// more reads than maxCrossHostTokens, the mirror gets the token its own
+// anonymous exchange issued each time, go-containerregistry's retry of the
+// 503 included, while the registry's token never reaches it.
 func TestRemoteGetRedirectedRegistryToken(t *testing.T) {
 	const regHost, mirrorHost = "registry.example", "mirror.example"
+	const reads = maxCrossHostTokens + 6
 	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[]}`)
-	var leaked, served atomic.Int32
+	var leaked, served, minted, unavailable atomic.Int32
+	var mirrorTokens sync.Map
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		switch r.Host {
@@ -3681,10 +3702,14 @@ func TestRemoteGetRedirectedRegistryToken(t *testing.T) {
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
-				_, _ = io.WriteString(w, `{"token":"placeholder-mirror-token"}`)
-			case auth != "Bearer placeholder-mirror-token":
+				tok := fmt.Sprintf("placeholder-mirror-token-%d", minted.Add(1))
+				mirrorTokens.Store("Bearer "+tok, true)
+				_, _ = io.WriteString(w, `{"token":"`+tok+`"}`)
+			case func() bool { _, ok := mirrorTokens.Load(auth); return !ok }():
 				w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+mirrorHost+`/token",service="mirror",scope="repository:imagetest/image:pull"`)
 				w.WriteHeader(http.StatusUnauthorized)
+			case unavailable.Add(1) == 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
 			default:
 				served.Add(1)
 				w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
@@ -3712,61 +3737,132 @@ func TestRemoteGetRedirectedRegistryToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	kc := registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}
-	desc, err := remote.Get(ref, Registry{Keychain: kc}.options(t.Context())...)
-	if err != nil {
-		t.Fatalf("remote.Get() = %v", err)
+	opts := Registry{Keychain: kc}.options(t.Context())
+	for i := range reads {
+		desc, err := remote.Get(ref, opts...)
+		if err != nil {
+			t.Fatalf("remote.Get() #%d = %v", i+1, err)
+		}
+		if !bytes.Equal(desc.Manifest, manifest) {
+			t.Fatalf("remote.Get() #%d read %q, want the mirror's manifest", i+1, desc.Manifest)
+		}
 	}
-	if !bytes.Equal(desc.Manifest, manifest) || served.Load() != 1 {
-		t.Errorf("remote.Get() read %q, mirror served %d times; want the mirror's manifest once", desc.Manifest, served.Load())
+	if served.Load() != reads || minted.Load() != reads {
+		t.Errorf("mirror served %d reads and minted %d tokens, want %d each", served.Load(), minted.Load(), reads)
 	}
 	if n := leaked.Load(); n != 0 {
 		t.Errorf("the mirror received the registry's credentials %d times, want none", n)
 	}
 }
 
-// TestRegistryGuardAnonymousToken checks that a redirected request may
-// carry only a bearer token an anonymous exchange issued through the same
-// guard, not one a credentialed exchange issued.
-func TestRegistryGuardAnonymousToken(t *testing.T) {
+// TestRegistryGuardCrossHostToken checks that a redirected request may
+// carry a bearer token only to an authority whose own challenge named the
+// realm of the anonymous exchange that issued it, as often as the client
+// retries it: not a token issued before any challenge, one a credentialed
+// exchange issued, one the registry's own realm issued to an anonymous
+// exchange, or one granted to another authority. Two authorities whose
+// challenges name one realm each get the tokens their exchanges return,
+// whichever exchange finishes first, and a 401 with several challenges
+// grants the token of whichever the client exchanges.
+func TestRegistryGuardCrossHostToken(t *testing.T) {
+	const mirrorRealm, otherRealm = "https://auth.example/token", "https://other.example/token"
+	var minted atomic.Int32
 	inner := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		body := `{}`
 		if r.URL.Path == "/token" {
-			body = `{"token":"` + r.URL.Query().Get("service") + `-token"}`
+			body := fmt.Sprintf(`{"token":"%s-%d"}`, r.URL.Hostname(), minted.Add(1))
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 		}
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		if r.Header.Get("Authorization") == "" {
+			h := http.Header{}
+			h.Add("WWW-Authenticate", `Bearer realm="`+mirrorRealm+`",service="mirror",scope="repository:imagetest/image:pull"`)
+			h.Add("WWW-Authenticate", `Bearer realm="`+otherRealm+`",service="mirror",scope="repository:imagetest/image:pull"`)
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: h, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
 	})
-	g := registryGuard{inner: inner, issued: &anonymousTokens{}}
-	exchange := func(service, auth string) {
-		r := httptest.NewRequest(http.MethodGet, "https://"+service+".example/token?scope=x&service="+service, nil)
+	g := registryGuard{inner: inner, crossHost: &crossHostTokens{}}
+	exchange := func(realm, auth string) string {
+		u, ok := exchangeURL(realm, "repository:imagetest/image:pull", "mirror")
+		if !ok {
+			t.Fatalf("exchangeURL(%q) failed", realm)
+		}
+		r := httptest.NewRequest(http.MethodGet, u, nil)
 		if auth != "" {
 			r.Header.Set("Authorization", auth)
 		}
 		resp, err := g.RoundTrip(r)
 		if err != nil {
-			t.Fatalf("token exchange for %s: %v", service, err)
+			t.Fatalf("token exchange at %s: %v", realm, err)
 		}
-		_ = resp.Body.Close()
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, _ := bearerToken(b)
+		return "Bearer " + tok
 	}
-	exchange("mirror", "")
-	exchange("registry", "Basic dXNlcjpzZWNyZXQ=")
-	redirected := func(tok string) error {
+	read := func(target, auth string) error {
 		first := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/imagetest/image/manifests/latest", nil)
 		first.Host = ""
-		r := httptest.NewRequest(http.MethodGet, "https://mirror.example/v2/imagetest/image/manifests/latest", nil)
+		r := httptest.NewRequest(http.MethodGet, target, nil)
 		r.Host = ""
 		r.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect, Request: first}
-		r.Header.Set("Authorization", "Bearer "+tok)
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
 		resp, err := g.RoundTrip(r)
 		if err == nil {
 			_ = resp.Body.Close()
 		}
 		return err
 	}
-	if err := redirected("mirror-token"); err != nil {
-		t.Errorf("the mirror's anonymous token: %v, want it sent", err)
+	const mirrorA, mirrorB = "https://cdn-a.example/v2/imagetest/image/manifests/latest", "https://cdn-b.example/v2/imagetest/image/manifests/latest"
+	sent := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Errorf("%s: %v, want it sent", what, err)
+		}
 	}
-	if err := redirected("registry-token"); err == nil || !strings.Contains(err.Error(), "another authority") {
-		t.Errorf("the registry's credentialed token: %v, want it refused", err)
+	refused := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "another authority") {
+			t.Errorf("%s: %v, want it refused", what, err)
+		}
+	}
+	early := exchange(mirrorRealm, "")
+	refused("a token issued before any challenge", read(mirrorA, early))
+	// Both shards challenge naming one realm; B's exchange finishes first.
+	sent("cdn-a's unauthenticated read", read(mirrorA, ""))
+	sent("cdn-b's unauthenticated read", read(mirrorB, ""))
+	tokB := exchange(mirrorRealm, "")
+	tokA := exchange(mirrorRealm, "")
+	sent("cdn-b's token", read(mirrorB, tokB))
+	sent("cdn-a's token", read(mirrorA, tokA))
+	sent("cdn-a's token, retried", read(mirrorA, tokA))
+	// The second challenge of the 401, exchanged instead of the first.
+	sent("a token from the 401's second challenge", read(mirrorA, exchange(otherRealm, "")))
+	refused("a credentialed exchange's token", read(mirrorA, exchange(mirrorRealm, "Basic dXNlcjpzZWNyZXQ=")))
+	refused("the registry realm's token", read(mirrorA, exchange("https://registry.example/token?signature=placeholder", "")))
+	refused("cdn-a's token at another authority", read("https://cdn-a.example:8443/v2/imagetest/image/manifests/latest", tokA))
+	// A grant is pushed out only by maxCrossHostTokens newer ones.
+	for i := range maxCrossHostTokens {
+		target := fmt.Sprintf("https://cdn-%d.example/v2/imagetest/image/manifests/latest", i)
+		sent("a shard's unauthenticated read", read(target, ""))
+		sent("a shard's token", read(target, exchange(mirrorRealm, "")))
+	}
+	refused("cdn-a's token after newer grants pushed it out", read(mirrorA, tokA))
+}
+
+// TestParseChallenge checks the WWW-Authenticate parsing the guard uses to
+// follow a cross-host exchange against the forms go-containerregistry reads.
+func TestParseChallenge(t *testing.T) {
+	scheme, p := parseChallenge(`Bearer realm="https://auth.example/token?a=1",service=registry, scope="repository:x:pull" ,Error="a\"b"`)
+	if scheme != "bearer" || p["realm"] != "https://auth.example/token?a=1" || p["service"] != "registry" || p["scope"] != "repository:x:pull" || p["error"] != `a"b` {
+		t.Errorf("parseChallenge() = %q, %q", scheme, p)
+	}
+	if scheme, p := parseChallenge(`Basic realm="x`); scheme != "basic" || len(p) != 0 {
+		t.Errorf("unterminated quote: parseChallenge() = %q, %q, want basic with no parameters", scheme, p)
 	}
 }
 
@@ -3813,6 +3909,97 @@ func TestLoadImageIndexConflictingDescriptors(t *testing.T) {
 	}
 	if d.loadRequests != 0 {
 		t.Errorf("load requests = %d, want 0", d.loadRequests)
+	}
+}
+
+// TestLoadImageIndexEmbeddedChild checks that the index walk takes a
+// child manifest the index embeds in its descriptor's data member without
+// reading it from the registry, which serves it nowhere else, that a child
+// served as plain JSON with no mediaType member takes the type its index
+// entry gives it, and that embedded content that doesn't match its
+// descriptor is refused before Docker is sent anything.
+func TestLoadImageIndexEmbeddedChild(t *testing.T) {
+	stripMediaType := func(b []byte) []byte {
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		delete(m, "mediaType")
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name    string
+		child   func(t *testing.T, repo name.Repository, serve func(types.MediaType, []byte) ocispec.Descriptor, config rawBlob, layers []rawBlob) ocispec.Descriptor
+		wantErr string
+	}{
+		{name: "embedded only", child: func(t *testing.T, repo name.Repository, _ func(types.MediaType, []byte) ocispec.Descriptor, config rawBlob, layers []rawBlob) ocispec.Descriptor {
+			var desc ocispec.Descriptor
+			pushRawImageEdited(t, repo, func(mt types.MediaType, b []byte) ocispec.Descriptor {
+				desc = ocispec.Descriptor{MediaType: string(mt), Digest: digest.Digest(sha256Digest(b)), Size: int64(len(b)), Data: b}
+				return desc
+			}, nil, config, layers...)
+			return desc
+		}},
+		{name: "embedded, content mismatched", wantErr: "the content the index embeds", child: func(t *testing.T, repo name.Repository, _ func(types.MediaType, []byte) ocispec.Descriptor, config rawBlob, layers []rawBlob) ocispec.Descriptor {
+			var desc ocispec.Descriptor
+			pushRawImageEdited(t, repo, func(mt types.MediaType, b []byte) ocispec.Descriptor {
+				desc = ocispec.Descriptor{MediaType: string(mt), Digest: digest.Digest(sha256Digest(b)), Size: int64(len(b)), Data: append(append([]byte{}, b...), ' ')}
+				return desc
+			}, nil, config, layers...)
+			return desc
+		}},
+		{name: "served as plain JSON, typed by its index entry", child: func(t *testing.T, repo name.Repository, serve func(types.MediaType, []byte) ocispec.Descriptor, config rawBlob, layers []rawBlob) ocispec.Descriptor {
+			desc := pushRawImageEdited(t, repo, func(_ types.MediaType, b []byte) ocispec.Descriptor {
+				return serve("application/json", b)
+			}, stripMediaType, config, layers...)
+			desc.MediaType = ocispec.MediaTypeImageManifest
+			return desc
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, serve := rawManifestRepo(t)
+			config, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+			child := tc.child(t, repo, serve, config, layers)
+			child.Platform = &ocispec.Platform{OS: "linux", Architecture: "amd64"}
+			b, err := json.Marshal(ocispec.Index{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{child}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := repo.Digest(serve(types.OCIImageIndex, b).Digest.String())
+			var childReads atomic.Int32
+			orig := registryTransport
+			t.Cleanup(func() { registryTransport = orig })
+			registryTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/manifests/"+child.Digest.String()) {
+					childReads.Add(1)
+				}
+				return orig.RoundTrip(r)
+			})
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+			err = loadImage(t.Context(), fakeDaemonClient(t, d), ref, Registry{})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("loadImage() = %v, want an error naming %q", err, tc.wantErr)
+				}
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0", d.loadRequests)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
+			if got, _ := d.lookup(LoadedName(ref).String()); got.ID != sha256Digest(config.b) {
+				t.Errorf("daemon has %s as %q, want %s", LoadedName(ref), got.ID, sha256Digest(config.b))
+			}
+			if child.Data != nil && childReads.Load() != 0 {
+				t.Errorf("the load read the embedded child from the registry %d times, want none", childReads.Load())
+			}
+		})
 	}
 }
 
