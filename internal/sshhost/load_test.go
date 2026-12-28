@@ -829,7 +829,7 @@ func TestLoadImageStalledCredentialHelper(t *testing.T) {
 	if d.loadRequests != 0 {
 		t.Errorf("load requests = %d, want 0", d.loadRequests)
 	}
-	if p, running := dockerauthtest.StillRunning(pid); running {
+	if p, running := dockerauthtest.StillRunning(t, pid); running {
 		t.Errorf("the credential helper (pid %d) still runs after the load returned", p)
 	}
 }
@@ -854,7 +854,7 @@ func TestPullImageStalledCredentialHelper(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > timeout+3*time.Second {
 		t.Errorf("pullImage() returned after %s, want soon after its %s deadline", elapsed, timeout)
 	}
-	if p, running := dockerauthtest.StillRunning(pid); running {
+	if p, running := dockerauthtest.StillRunning(t, pid); running {
 		t.Errorf("the credential helper (pid %d) still runs after the pull returned", p)
 	}
 }
@@ -1597,36 +1597,101 @@ func TestLoadImageRawPreflight(t *testing.T) {
 // as a registry may send it as the manifest's Content-Type.
 const paramContentType = types.OCIManifestSchema1 + "; charset=utf-8"
 
-// pushParamContentTypeImage pushes an image for platform to a new
-// in-process registry, which serves its manifest with paramContentType,
-// and returns its by-digest reference.
-func pushParamContentTypeImage(t *testing.T, platform ggcrv1.Platform) name.Digest {
+// pushContentTypeImage pushes an image for platform to a new in-process
+// registry, which serves its manifest, edited by edit if it is not nil,
+// with contentType, and returns its by-digest reference.
+func pushContentTypeImage(t *testing.T, platform ggcrv1.Platform, contentType types.MediaType, edit func([]byte) []byte) name.Digest {
 	t.Helper()
 	repo, serve := rawManifestRepo(t)
 	config, layers := imageBlobs(t, platform, "sha256", "sha256", "sha256")
-	serveWithParam := func(_ types.MediaType, b []byte) ocispec.Descriptor { return serve(paramContentType, b) }
-	desc := pushRawImageEdited(t, repo, serveWithParam, nil, config, layers...)
+	serveAs := func(_ types.MediaType, b []byte) ocispec.Descriptor { return serve(contentType, b) }
+	desc := pushRawImageEdited(t, repo, serveAs, edit, config, layers...)
 	return repo.Digest(desc.Digest.String())
 }
 
 // TestLoadImageContentTypeParameter loads an image whose registry sends
-// its manifest's Content-Type with a parameter, into each store. The
-// archive's index.json names the manifest by its media type alone, which
-// the containerd store matches whole, so the image is usable there too.
+// its manifest's Content-Type with a parameter, or as generic JSON, into
+// each store. The archive's index.json names the manifest by its media
+// type alone, or by the manifest's own mediaType member for a generic
+// type, which the containerd store matches whole, so the image is usable
+// there too.
 func TestLoadImageContentTypeParameter(t *testing.T) {
 	for _, store := range stores {
+		for _, contentType := range []types.MediaType{paramContentType, "application/json", "application/json; charset=utf-8"} {
+			t.Run(string(store)+"/"+string(contentType), func(t *testing.T) {
+				ref := pushContentTypeImage(t, linuxAMD64, contentType, nil)
+				d := &fakeDaemon{arch: "amd64", store: store}
+				cli := fakeDaemonClient(t, d)
+
+				if err := loadImage(t.Context(), cli, ref, Registry{}); err != nil {
+					t.Fatalf("loadImage() = %v", err)
+				}
+				if _, ok := d.lookup(LoadedName(ref).String()); !ok {
+					t.Errorf("the daemon has no image %s", LoadedName(ref))
+				}
+			})
+		}
+	}
+}
+
+// TestLoadImageGenericContentTypeNoMediaType loads an image whose registry
+// serves its manifest as generic JSON, and whose manifest has no mediaType
+// member. Nothing names its type, so the load fails before anything is
+// sent.
+func TestLoadImageGenericContentTypeNoMediaType(t *testing.T) {
+	dropMediaType := func(b []byte) []byte {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		delete(m, "mediaType")
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, store := range stores {
 		t.Run(string(store), func(t *testing.T) {
-			ref := pushParamContentTypeImage(t, linuxAMD64)
+			ref := pushContentTypeImage(t, linuxAMD64, "application/json", dropMediaType)
 			d := &fakeDaemon{arch: "amd64", store: store}
 			cli := fakeDaemonClient(t, d)
 
-			if err := loadImage(t.Context(), cli, ref, Registry{}); err != nil {
-				t.Fatalf("loadImage() = %v", err)
+			err := loadImage(t.Context(), cli, ref, Registry{})
+			if err == nil || !strings.Contains(err.Error(), "names no image or index media type") {
+				t.Fatalf("loadImage() = %v, want an error that the manifest names no media type", err)
 			}
-			if _, ok := d.lookup(LoadedName(ref).String()); !ok {
-				t.Errorf("the daemon has no image %s", LoadedName(ref))
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.loadRequests != 0 {
+				t.Errorf("load requests = %d, want 0: no load starts for a manifest of no known type", d.loadRequests)
 			}
 		})
+	}
+}
+
+func TestManifestMediaType(t *testing.T) {
+	for _, tc := range []struct {
+		served types.MediaType
+		raw    string
+		want   types.MediaType // empty for an error
+	}{
+		{served: types.OCIManifestSchema1, raw: `{}`, want: types.OCIManifestSchema1},
+		{served: paramContentType, raw: `{}`, want: types.OCIManifestSchema1},
+		{served: "application/json", raw: `{"mediaType":"` + string(types.DockerManifestSchema2) + `"}`, want: types.DockerManifestSchema2},
+		{served: "application/json", raw: `{"mediaType":"` + string(types.OCIImageIndex) + `"}`, want: types.OCIImageIndex},
+		{served: "", raw: `{"mediaType":"` + string(types.OCIManifestSchema1) + `"}`, want: types.OCIManifestSchema1},
+		{served: "application/json", raw: `{}`},
+		{served: "application/json", raw: `{"mediaType":"application/json"}`},
+		{served: "text/plain", raw: `not json`},
+	} {
+		got, err := manifestMediaType(tc.served, []byte(tc.raw))
+		switch {
+		case tc.want == "" && err == nil:
+			t.Errorf("manifestMediaType(%q, %s) = %q, want an error", tc.served, tc.raw, got)
+		case tc.want != "" && (err != nil || got != tc.want):
+			t.Errorf("manifestMediaType(%q, %s) = %q, %v, want %q", tc.served, tc.raw, got, err, tc.want)
+		}
 	}
 }
 
@@ -1675,6 +1740,16 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 				return
 			}
 			http.Redirect(w, r, "http://blobs.example.com"+r.URL.Path+presigned, http.StatusTemporaryRedirect)
+		}},
+		// A redirect whose Location net/http can't parse, a network-path
+		// reference with an invalid escape and a presigned query, is
+		// refused without repeating the Location.
+		{name: "malformed redirect", wantErr: "Location header is not a valid URL", registry: func(w http.ResponseWriter, r *http.Request) {
+			if requireBasic(w, r) || r.URL.Path == "/v2/" {
+				return
+			}
+			w.Header().Set("Location", "//blobs.example.invalid/a%zz"+presigned)
+			w.WriteHeader(http.StatusTemporaryRedirect)
 		}},
 		{name: "redirect loop", wantErr: fmt.Sprintf("stopped after %d redirects", maxRedirects), registry: func(w http.ResponseWriter, r *http.Request) {
 			if requireBasic(w, r) || r.URL.Path == "/v2/" {
@@ -2150,27 +2225,30 @@ func TestLoadImageDocker(t *testing.T) {
 	}
 
 	// An image whose registry sends its manifest's Content-Type with a
-	// parameter loads, and a container is created from it: the containerd
-	// store matches the archive's media type whole when it walks the image.
-	paramRef := pushParamContentTypeImage(t, own)
-	paramTag := LoadedName(paramRef)
-	dockerCleanup(t, "image "+paramTag.String(), func(ctx context.Context) error {
-		_, err := cli.ImageRemove(ctx, paramTag.String(), client.ImageRemoveOptions{Force: true})
-		return err
-	})
-	if err := loadImage(ctx, cli, paramRef, Registry{}); err != nil {
-		t.Fatalf("loadImage() of an image served as %q = %v", paramContentType, err)
+	// parameter, or as generic JSON, loads, and a container is created
+	// from it: the containerd store matches the archive's media type whole
+	// when it walks the image.
+	for _, contentType := range []types.MediaType{paramContentType, "application/json"} {
+		paramRef := pushContentTypeImage(t, own, contentType, nil)
+		paramTag := LoadedName(paramRef)
+		dockerCleanup(t, "image "+paramTag.String(), func(ctx context.Context) error {
+			_, err := cli.ImageRemove(ctx, paramTag.String(), client.ImageRemoveOptions{Force: true})
+			return err
+		})
+		if err := loadImage(ctx, cli, paramRef, Registry{}); err != nil {
+			t.Fatalf("loadImage() of an image served as %q = %v", contentType, err)
+		}
+		paramCreated, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+			Config: &container.Config{Image: paramTag.String(), Cmd: []string{"true"}},
+		})
+		if err != nil {
+			t.Fatalf("creating a container from %s, served as %q: %v", paramTag, contentType, err)
+		}
+		dockerCleanup(t, "container "+paramCreated.ID, func(ctx context.Context) error {
+			_, err := cli.ContainerRemove(ctx, paramCreated.ID, client.ContainerRemoveOptions{Force: true})
+			return err
+		})
 	}
-	paramCreated, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: paramTag.String(), Cmd: []string{"true"}},
-	})
-	if err != nil {
-		t.Fatalf("creating a container from %s, served as %q: %v", paramTag, paramContentType, err)
-	}
-	dockerCleanup(t, "container "+paramCreated.ID, func(ctx context.Context) error {
-		_, err := cli.ContainerRemove(ctx, paramCreated.ID, client.ContainerRemoveOptions{Force: true})
-		return err
-	})
 }
 
 // cleanupTimeout bounds each removal dockerCleanup registers.
@@ -2275,5 +2353,15 @@ func TestRedactURLQueries(t *testing.T) {
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Error("the redacted error does not unwrap to its cause")
+	}
+	// A Location net/http failed to parse, quoted in its error: a
+	// network-path reference, and a scheme in upper case.
+	for msg, want := range map[string]string{
+		`failed to parse Location header "//blobs.example.com/a%zz?X-Amz-Signature=placeholder": invalid URL escape "%zz"`: `failed to parse Location header "//blobs.example.com/a%zz?REDACTED": invalid URL escape "%zz"`,
+		`Get "HTTPS://blobs.example.com/b?X-Amz-Signature=placeholder": EOF`:                                               `Get "HTTPS://blobs.example.com/b?REDACTED": EOF`,
+	} {
+		if got := redactURLQueries(errors.New(msg)).Error(); got != want {
+			t.Errorf("redactURLQueries(%q) = %q, want %q", msg, got, want)
+		}
 	}
 }

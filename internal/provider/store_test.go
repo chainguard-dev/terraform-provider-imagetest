@@ -141,7 +141,7 @@ func TestProviderKeychainStalledDockerHelper(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Errorf("Resolve() returned after %s, want soon after its 500ms deadline", elapsed)
 	}
-	if p, running := dockerauthtest.StillRunning(pid); running {
+	if p, running := dockerauthtest.StillRunning(t, pid); running {
 		t.Errorf("the credential helper (pid %d) still runs after the resolve returned", p)
 	}
 }

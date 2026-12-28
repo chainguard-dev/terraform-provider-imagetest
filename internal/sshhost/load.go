@@ -243,12 +243,42 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if hops >= maxRedirects {
 		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", guardOrigin(req.URL), maxRedirects))
 	}
-	return g.inner.RoundTrip(req)
+	resp, err := g.inner.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	// net/http follows a redirect by parsing its Location against the
+	// request's URL, and quotes the raw Location in the error when that
+	// fails. A malformed Location can carry a presigned query too, in a
+	// form redactURLQueries may not recognize (a network-path reference
+	// with an invalid escape, say), so the response is refused here with an
+	// error that doesn't repeat it.
+	if isFollowedRedirect(resp.StatusCode) {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if _, perr := req.URL.Parse(loc); perr != nil {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("refusing the redirect from %s: its Location header is not a valid URL", guardOrigin(req.URL))
+			}
+		}
+	}
+	return resp, nil
+}
+
+// isFollowedRedirect reports whether net/http's client follows a response
+// with status code, and so parses its Location (http.redirectBehavior).
+func isFollowedRedirect(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
 }
 
 // urlQuery matches the query of a URL in an error message, up to the
-// quote, space or end that closes the URL.
-var urlQuery = regexp.MustCompile(`(https?://[^\s"?]*)\?[^\s"]*`)
+// quote, space or end that closes the URL: an http or https URL, its
+// scheme in any case, or a network-path reference ("//host/path?query").
+var urlQuery = regexp.MustCompile(`(?i)((?:https?:)?//[^\s"?]*)\?[^\s"]*`)
 
 // redactURLQueries returns err with the query of each URL in its message
 // replaced by "?REDACTED", and nil for nil. A registry can redirect a blob
@@ -345,8 +375,12 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 	// image read from desc keeps it as its own (ggcr's remoteImage), so it
 	// goes into the archive's index.json. The containerd store matches
 	// that descriptor's mediaType whole, so it can't walk an image whose
-	// type carries a parameter, such as "; charset=utf-8".
-	desc.MediaType = canonicalMediaType(desc.MediaType)
+	// type carries a parameter, such as "; charset=utf-8", or is generic,
+	// such as "application/json" (see manifestMediaType).
+	desc.MediaType, err = manifestMediaType(desc.MediaType, desc.Manifest)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+	}
 	if !desc.MediaType.IsIndex() {
 		img, err := desc.Image()
 		if err != nil {
@@ -383,6 +417,40 @@ func canonicalMediaType(mt types.MediaType) types.MediaType {
 		return mt
 	}
 	return types.MediaType(base)
+}
+
+// manifestMediaType returns the media type to read a manifest the
+// registry served as served, with raw as its body: served without its
+// parameters (see canonicalMediaType) if that is a manifest or index type,
+// and otherwise the manifest's own mediaType member if that is one. A
+// static registry or a proxy may serve a manifest as a generic type, such
+// as "application/json", which go-containerregistry reads as an image
+// whatever it is (Descriptor.Image), and which the containerd store can't
+// walk once it is in the archive's index.json. When neither names a
+// manifest or index type, it returns an error, before anything is sent.
+func manifestMediaType(served types.MediaType, raw []byte) (types.MediaType, error) {
+	if mt := canonicalMediaType(served); isManifestType(mt) {
+		return mt, nil
+	}
+	var doc struct {
+		MediaType types.MediaType `json:"mediaType"`
+	}
+	if err := json.Unmarshal(raw, &doc); err == nil && isManifestType(doc.MediaType) {
+		return doc.MediaType, nil
+	}
+	return "", fmt.Errorf("the registry served the manifest as %q, and the manifest names no image or index media type of its own", served)
+}
+
+// isManifestType reports whether mt is an image manifest or index type,
+// schema 1's included, which desc.Image then refuses with its own error.
+func isManifestType(mt types.MediaType) bool {
+	switch mt {
+	case types.OCIManifestSchema1, types.DockerManifestSchema2,
+		types.OCIImageIndex, types.DockerManifestList,
+		types.DockerManifestSchema1, types.DockerManifestSchema1Signed:
+		return true
+	}
+	return false
 }
 
 // errNoMatch is returned when an index has no image for the platform.

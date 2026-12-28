@@ -51,10 +51,22 @@ func Helper(t *testing.T, name, body string) {
 // of the test if it still runs.
 func StallingHelper(t *testing.T, registry string) (started func() (pid int, ok bool)) {
 	t.Helper()
-	pidFile := filepath.Join(t.TempDir(), "pid")
-	Helper(t, "imagetest-stall", "echo $$ > "+pidFile+".tmp && mv "+pidFile+".tmp "+pidFile+"\nexec sleep 300")
+	read := PIDFile(t, "IMAGETEST_STALL_PID")
+	Helper(t, "imagetest-stall", `echo $$ > "$IMAGETEST_STALL_PID.tmp" && mv "$IMAGETEST_STALL_PID.tmp" "$IMAGETEST_STALL_PID"
+exec sleep 300`)
 	Config(t, map[string]any{"credHelpers": map[string]string{registry: "imagetest-stall"}})
-	read := func() (int, bool) {
+	return read
+}
+
+// PIDFile sets the environment variable env, for the rest of the test, to
+// a new file's path, which a helper writes a process ID to. It returns a
+// function that gives that process ID, and false if none was written yet.
+// The process is killed at the end of the test if it still runs.
+func PIDFile(t *testing.T, env string) (read func() (pid int, ok bool)) {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv(env, pidFile)
+	read = func() (int, bool) {
 		b, err := os.ReadFile(pidFile)
 		if err != nil {
 			return 0, false
@@ -70,12 +82,16 @@ func StallingHelper(t *testing.T, registry string) (started func() (pid int, ok 
 	return read
 }
 
-// StillRunning reports whether the helper StallingHelper's started
-// reports still runs. A helper killed before it wrote its process ID
-// doesn't.
-func StillRunning(started func() (int, bool)) (pid int, running bool) {
+// StillRunning reports whether the process started reports still runs.
+// It fails the test if started reports no process ID: a helper that never
+// recorded one can't be shown to have stopped.
+func StillRunning(t *testing.T, started func() (int, bool)) (pid int, running bool) {
+	t.Helper()
 	pid, ok := started()
-	return pid, ok && Running(pid)
+	if !ok {
+		t.Fatal("the credential helper never recorded its process ID")
+	}
+	return pid, Running(pid)
 }
 
 // Running reports whether process pid still runs.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,7 +101,74 @@ func TestKeychainStalledHelper(t *testing.T) {
 	if d := time.Since(start); d > 500*time.Millisecond+2*helperWaitDelay {
 		t.Errorf("Resolve() returned after %s, want soon after the 500ms deadline", d)
 	}
-	if p, running := dockerauthtest.StillRunning(pid); running {
+	if p, running := dockerauthtest.StillRunning(t, pid); running {
 		t.Errorf("the credential helper (pid %d) still runs after the resolve returned", p)
+	}
+}
+
+// TestKeychainHelperOutputHeldOpen resolves with a credential helper that
+// prints its credentials and exits, while a process it started keeps its
+// stdout open. The resolve returns within the wait delay, with an error
+// that doesn't quote the credentials.
+func TestKeychainHelperOutputHeldOpen(t *testing.T) {
+	const secret = "synthetic-secret-a1b2c3"
+	child := dockerauthtest.PIDFile(t, "IMAGETEST_HOLD_PID")
+	dockerauthtest.Helper(t, "imagetest-hold", `cat >/dev/null
+printf '{"ServerURL":"example.com","Username":"user","Secret":"`+secret+`"}'
+sleep 300 &
+echo $! > "$IMAGETEST_HOLD_PID"`)
+	dockerauthtest.Config(t, map[string]any{"credHelpers": map[string]string{"example.com": "imagetest-hold"}})
+
+	start := time.Now()
+	_, err := authn.Resolve(t.Context(), Keychain, name.MustParseReference("example.com/repo").Context())
+	// client.Get formats the helper's error with %v, so match its text.
+	if err == nil || !strings.Contains(err.Error(), errHelperOutputOpen.Error()) {
+		t.Fatalf("Resolve() = %v, want errHelperOutputOpen", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("Resolve() error %q quotes the helper's secret", err)
+	}
+	if d := time.Since(start); d > 3*helperWaitDelay {
+		t.Errorf("Resolve() returned after %s, want soon after the %s wait delay", d, helperWaitDelay)
+	}
+	if _, ok := child(); !ok {
+		t.Error("the helper's child never recorded its process ID")
+	}
+}
+
+// TestKeychainHelperFailsAfterOutput resolves with a credential helper
+// that prints its credentials and then exits non-zero. The resolve fails
+// with an error that doesn't quote the credentials.
+func TestKeychainHelperFailsAfterOutput(t *testing.T) {
+	const secret = "synthetic-secret-d4e5f6"
+	dockerauthtest.Helper(t, "imagetest-fail", `cat >/dev/null
+printf '{"ServerURL":"example.com","Username":"user","Secret":"`+secret+`"}'
+exit 1`)
+	dockerauthtest.Config(t, map[string]any{"credHelpers": map[string]string{"example.com": "imagetest-fail"}})
+
+	_, err := authn.Resolve(t.Context(), Keychain, name.MustParseReference("example.com/repo").Context())
+	if err == nil {
+		t.Fatal("Resolve() = nil, want the helper's failure")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("Resolve() error %q quotes the helper's secret", err)
+	}
+}
+
+// TestKeychainHelperNotFound resolves with a credential helper that fails
+// with credentials-not-found on stdout, which still reads as no
+// credentials: anonymous.
+func TestKeychainHelperNotFound(t *testing.T) {
+	dockerauthtest.Helper(t, "imagetest-none", `cat >/dev/null
+echo "credentials not found in native keychain"
+exit 1`)
+	dockerauthtest.Config(t, map[string]any{"credHelpers": map[string]string{"example.com": "imagetest-none"}})
+
+	auth, err := authn.Resolve(t.Context(), Keychain, name.MustParseReference("example.com/repo").Context())
+	if err != nil {
+		t.Fatalf("Resolve() = %v, want anonymous", err)
+	}
+	if auth != authn.Anonymous {
+		t.Errorf("Resolve() = %v, want authn.Anonymous", auth)
 	}
 }

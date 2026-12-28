@@ -12,6 +12,7 @@ package dockerauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -199,8 +200,41 @@ func helperProgram(ctx context.Context, helper string) client.ProgramFunc {
 
 type program struct{ cmd *exec.Cmd }
 
-func (p program) Output() ([]byte, error) { return p.cmd.Output() }
-func (p program) Input(in io.Reader)      { p.cmd.Stdin = in }
+// errHelperOutputOpen is the error for a helper whose output stayed open
+// after it exited, because a process it started still holds it.
+var errHelperOutputOpen = errors.New("credential helper exited but a process it started kept its output open")
+
+// Output runs the helper. client.Get quotes the helper's output in the
+// error it returns for a failed run, and the output of a helper that
+// printed its credentials before it failed, was killed, or left a process
+// holding its stdout, holds those credentials. So on any error, Output
+// returns the output only when it is one of the messages client.Get reads
+// (credentials not found, missing server URL or username), and otherwise
+// none; a helper whose output stayed open past helperWaitDelay gives
+// errHelperOutputOpen.
+func (p program) Output() ([]byte, error) {
+	out, err := p.cmd.Output()
+	switch {
+	case err == nil:
+		return out, nil
+	case errors.Is(err, exec.ErrWaitDelay):
+		return nil, errHelperOutputOpen
+	case isHelperMessage(string(out)):
+		return out, err
+	default:
+		return nil, err
+	}
+}
+
+// isHelperMessage reports whether out is a message client.Get reads from
+// a failed helper.
+func isHelperMessage(out string) bool {
+	return credentials.IsErrCredentialsNotFoundMessage(out) ||
+		credentials.IsCredentialsMissingServerURLMessage(out) ||
+		credentials.IsCredentialsMissingUsernameMessage(out)
+}
+
+func (p program) Input(in io.Reader) { p.cmd.Stdin = in }
 
 func fileExists(path string) bool {
 	fi, err := os.Stat(path)
