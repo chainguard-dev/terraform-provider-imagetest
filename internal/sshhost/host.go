@@ -69,6 +69,18 @@ type Host struct {
 	// profile. Pulls fail without them.
 	PullECRWithHostCredentials bool
 
+	// LoadImagesOverSSH reads each image from its registry here, with
+	// Registry and for the daemon's platform, and loads it into
+	// the host's daemon over the Docker tunnel, under LoadedName. No
+	// registry credential reaches the host, so the host needs none of its
+	// own. An image the daemon already has, by config or manifest digest,
+	// is not sent again. It excludes PullECRWithHostCredentials.
+	LoadImagesOverSSH bool
+
+	// Registry is the keychain and user agent LoadImagesOverSSH reads
+	// images with.
+	Registry Registry
+
 	// LockPath, when set, is a file on the host the driver takes an
 	// exclusive flock on for the length of the run, see AcquireLock.
 	LockPath string

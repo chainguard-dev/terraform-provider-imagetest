@@ -17,6 +17,7 @@ import (
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/docker"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
 	issh "github.com/chainguard-dev/terraform-provider-imagetest/internal/ssh"
@@ -54,19 +55,27 @@ func (h *Host) dockerClient(ctx context.Context) (*client.Client, error) {
 		return nil, fmt.Errorf("creating SSH connection helper: %w", err)
 	}
 
-	cli, err := client.New(
-		client.WithHTTPClient(&http.Client{
-			Transport: &http.Transport{DialContext: helper.Dialer},
-		}),
-		client.WithHost(url),
-		client.WithDialContext(helper.Dialer),
-	)
+	cli, err := newDockerClient(url, helper.Dialer)
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
 
 	log.Info("created Docker SSH client", "target", url)
 	return cli, nil
+}
+
+// newDockerClient returns a Docker client for host whose connections dial
+// makes. Each connection is watched (see watchedConn), so a load stops
+// reading the registry as soon as the tunnel drops (see streamLoad).
+func newDockerClient(host string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) (*client.Client, error) {
+	dial = watchDial(dial)
+	return client.New(
+		client.WithHTTPClient(&http.Client{
+			Transport: &http.Transport{DialContext: dial},
+		}),
+		client.WithHost(host),
+		client.WithDialContext(dial),
+	)
 }
 
 // sshOpts returns the OpenSSH options for the docker dial-stdio connection.
@@ -130,16 +139,22 @@ func (h *Host) waitDocker(ctx context.Context, cli *client.Client) error {
 	return nil
 }
 
-// pullImage pulls ref into the host's Docker daemon, retrying with backoff.
-// With PullECRWithHostCredentials set, an image in a private ECR registry is
-// pulled on the host with the host's own credentials (see pullOnHost). Every
-// other pull sends the caller's registry credentials to the daemon.
+// pullImage puts ref into the host's Docker daemon, retrying with backoff.
+// With LoadImagesOverSSH set, the image is read here with Registry
+// and loaded over the tunnel (see loadImage), so no registry
+// credential reaches the host. With PullECRWithHostCredentials set, an
+// image in a private ECR registry is pulled on the host with the host's
+// own credentials (see pullOnHost). Every other pull sends the caller's
+// registry credentials to the daemon.
 func (h *Host) pullImage(ctx context.Context, cli *client.Client, ref name.Reference) error {
 	var pull func(context.Context) error
-	if h.pullsOnHost(ref) {
+	switch {
+	case h.LoadImagesOverSSH:
+		pull = func(ctx context.Context) error { return loadImage(ctx, cli, ref, h.Registry) }
+	case h.pullsOnHost(ref):
 		pull = func(ctx context.Context) error { return h.pullOnHost(ctx, ref) }
-	} else {
-		auth, err := callerRegistryAuth(ref)
+	default:
+		auth, err := callerRegistryAuth(ctx, ref)
 		if err != nil {
 			return err
 		}
@@ -168,14 +183,16 @@ func (h *Host) pullImage(ctx context.Context, cli *client.Client, ref name.Refer
 }
 
 // callerRegistryAuth returns the caller's credentials for ref's registry from
-// the default keychain, encoded for the Docker API's RegistryAuth.
-func callerRegistryAuth(ref name.Reference) (string, error) {
-	auth, err := authn.DefaultKeychain.Resolve(ref.Context().Registry)
+// Docker's config, encoded for the Docker API's RegistryAuth. It reads them
+// with dockerauth.Keychain under ctx, so a stalled credential helper is
+// killed when ctx ends, and can't hold the host lock past it.
+func callerRegistryAuth(ctx context.Context, ref name.Reference) (string, error) {
+	auth, err := authn.Resolve(ctx, dockerauth.Keychain, ref.Context().Registry)
 	if err != nil {
 		return "", fmt.Errorf("resolving registry auth: %w", err)
 	}
 
-	authConfig, err := auth.Authorization()
+	authConfig, err := authn.Authorization(ctx, auth)
 	if err != nil {
 		return "", fmt.Errorf("getting auth config: %w", err)
 	}
@@ -263,11 +280,15 @@ func hostPullScript(ref name.Reference) ([]string, error) {
 }
 
 // PrePullImages pulls images into the host's Docker daemon the same way Run
-// pulls the test image (see pullImage): with the caller's keychain, or for
-// ECR images with the host's own credentials when PullECRWithHostCredentials
-// is set. References are pulled as given (by digest when the caller resolved
-// one) and never with a platform override: the daemon selects its own
-// platform from a multi-arch index.
+// pulls the test image (see pullImage): with the caller's keychain, for ECR
+// images with the host's own credentials when PullECRWithHostCredentials is
+// set, or read with Registry and loaded over the tunnel when
+// LoadImagesOverSSH is set. References
+// are pulled as given (by digest when the caller resolved one) and never
+// with a platform override: the daemon's own platform is selected from a
+// multi-arch index, or for a load, the image for exactly the daemon's
+// platform at its baseline CPU variant (see daemonPlatform and
+// selectManifest).
 func (h *Host) PrePullImages(ctx context.Context, images []string) error {
 	if len(images) == 0 {
 		return nil
@@ -333,7 +354,7 @@ func (h *Host) runContainer(ctx context.Context, cli *client.Client, ref name.Re
 	containerName := fmt.Sprintf("%s-test-%s", h.Name, uuid.New().String()[:8])
 	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
-			Image:        ref.String(),
+			Image:        h.containerImage(ref),
 			User:         "0:0",
 			Env:          env,
 			Labels:       h.Labels(),

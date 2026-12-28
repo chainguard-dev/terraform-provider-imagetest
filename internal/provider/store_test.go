@@ -3,13 +3,25 @@ package provider
 import (
 	"archive/tar"
 	"bytes"
+	"context"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth/dockerauthtest"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 )
 
 // tarLayer builds an in-memory layer containing the given paths. Paths with a
@@ -107,4 +119,165 @@ func TestEntrypointPathAllowed(t *testing.T) {
 	for _, p := range denied {
 		assert.False(t, entrypointPathAllowed(p), "expected %q to be denied", p)
 	}
+}
+
+// TestProviderKeychainStalledDockerHelper resolves a registry that only
+// Docker's config covers, through a credential helper that never answers,
+// as ECR's does when it stalls fetching a token. The resolve returns at
+// the caller's deadline and the helper is no longer running, so an ssh
+// load can't hold the host lock past its deadline.
+func TestProviderKeychainStalledDockerHelper(t *testing.T) {
+	pid := dockerauthtest.StallingHelper(t, "123456789012.dkr.ecr.us-east-1.amazonaws.com")
+	reg, err := name.NewRegistry("123456789012.dkr.ecr.us-east-1.amazonaws.com")
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = authn.Resolve(ctx, providerKeychain(authn.NewMultiKeychain()), reg)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Resolve() = %v, want the context's deadline", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Resolve() returned after %s, want soon after its 500ms deadline", elapsed)
+	}
+	if p, running := dockerauthtest.StillRunning(t, pid); running {
+		t.Errorf("the credential helper (pid %d) still runs after the resolve returned", p)
+	}
+}
+
+// TestProviderKeychainDetachesGoogleContext checks that the Google keychain
+// resolves under a context that keeps the caller's values but not its
+// cancellation or deadline, since google.Keychain keeps its first context
+// for every later token refresh, and that the context carries a token
+// client with googleTokenTimeout, which bounds each token request instead.
+func TestProviderKeychainDetachesGoogleContext(t *testing.T) {
+	type key struct{}
+	rec := &recordingKeychain{}
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), key{}, "value"), time.Hour)
+	defer cancel()
+
+	if _, err := authn.Resolve(ctx, providerKeychain(rec), googleRegistry(t)); err != nil {
+		t.Fatalf("Resolve() = %v", err)
+	}
+	if rec.ctx == nil {
+		t.Fatal("the Google keychain was not asked")
+	}
+	cancel()
+	if err := rec.ctx.Err(); err != nil {
+		t.Errorf("the Google keychain's context ended with the caller's: %v", err)
+	}
+	if _, ok := rec.ctx.Deadline(); ok {
+		t.Error("the Google keychain got a context with a deadline")
+	}
+	if got := rec.ctx.Value(key{}); got != "value" {
+		t.Errorf("the Google keychain's context lost the caller's values: %v", got)
+	}
+	hc, ok := rec.ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if !ok || hc.Timeout != googleTokenTimeout {
+		t.Errorf("the Google keychain's context has token client %+v, want one with a %v timeout", hc, googleTokenTimeout)
+	}
+}
+
+// TestProviderKeychainStalledGoogleCredentials stalls the Google keychain,
+// as google.Keychain stalls on a token endpoint that accepts the
+// connection and never answers, first while it resolves, then while it
+// refreshes a token. A registry read whose context has a deadline, as the
+// ssh driver's setup has, still ends at that deadline, and the next read
+// is not held up behind the stalled one.
+func TestProviderKeychainStalledGoogleCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kc   *stallingKeychain
+	}{
+		{"resolve", &stallingKeychain{stallResolve: true, release: make(chan struct{})}},
+		{"token refresh", &stallingKeychain{release: make(chan struct{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer close(tc.kc.release)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer srv.Close()
+			ref, err := name.ParseReference(strings.TrimPrefix(srv.URL, "http://")+"/test/image:latest", name.Insecure)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kc := providerKeychain(tc.kc)
+
+			for i := range 2 {
+				ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+				done := make(chan error, 1)
+				go func() {
+					_, err := remote.Get(ref, remote.WithAuthFromKeychain(kc), remote.WithContext(ctx))
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("read %d: remote.Get() = %v, want the read's deadline", i, err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("read %d: remote.Get() still waiting 5s past its 200ms deadline, on the stalled credentials", i)
+				}
+				cancel()
+			}
+			if tc.kc.calls.Load() == 0 {
+				t.Error("the Google keychain was not asked")
+			}
+		})
+	}
+}
+
+// googleRegistry is an Artifact Registry host, which google.Keychain
+// resolves for.
+func googleRegistry(t *testing.T) name.Registry {
+	t.Helper()
+	res, err := name.NewRegistry("us-docker.pkg.dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// recordingKeychain records the context it resolves with and resolves
+// anonymously.
+type recordingKeychain struct{ ctx context.Context }
+
+func (r *recordingKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
+	return authn.Anonymous, nil
+}
+
+func (r *recordingKeychain) ResolveContext(ctx context.Context, _ authn.Resource) (authn.Authenticator, error) {
+	r.ctx = ctx
+	return authn.Anonymous, nil
+}
+
+// stallingKeychain blocks until release is closed, ignoring every
+// context: in ResolveContext with stallResolve, otherwise in the
+// Authorization of the authenticator it resolves.
+type stallingKeychain struct {
+	stallResolve bool
+	release      chan struct{}
+	calls        atomic.Int32
+}
+
+func (s *stallingKeychain) Resolve(r authn.Resource) (authn.Authenticator, error) {
+	return s.ResolveContext(context.Background(), r)
+}
+
+func (s *stallingKeychain) ResolveContext(context.Context, authn.Resource) (authn.Authenticator, error) {
+	s.calls.Add(1)
+	if s.stallResolve {
+		<-s.release
+	}
+	return stallingAuth{s.release}, nil
+}
+
+type stallingAuth struct{ release chan struct{} }
+
+func (s stallingAuth) Authorization() (*authn.AuthConfig, error) {
+	<-s.release
+	return &authn.AuthConfig{Username: "oauth2accesstoken", Password: "token"}, nil
 }

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -62,6 +64,16 @@ func TestValidate(t *testing.T) {
 		name:    "relative lock_path rejected",
 		mutate:  func(c *Config) { c.LockPath = "gpu.lock" },
 		wantErr: `lock_path "gpu.lock" must be an absolute path`,
+	}, {
+		name:   "load_images_over_ssh accepted",
+		mutate: func(c *Config) { c.LoadImagesOverSSH = true },
+	}, {
+		name: "load_images_over_ssh with pull_ecr_with_host_credentials rejected",
+		mutate: func(c *Config) {
+			c.LoadImagesOverSSH = true
+			c.PullECRWithHostCredentials = true
+		},
+		wantErr: "load_images_over_ssh and pull_ecr_with_host_credentials can't both be set",
 	}}
 
 	for _, tc := range tests {
@@ -208,7 +220,8 @@ func TestSetupSSHConnectionError(t *testing.T) {
 	known := filepath.Join(dir, "known_hosts")
 	require.NoError(t, os.WriteFile(known, fmt.Appendf(nil, "[127.0.0.1]:%d %s\n", port, testHostKeyLine), 0o644))
 
-	d, err := NewDriver(Config{Host: "127.0.0.1", SSHPort: int32(port), SSHKey: key, KnownHosts: known, LockPath: "/var/lock/imagetest/gpu"})
+	reg := sshhost.Registry{Keychain: authn.NewMultiKeychain(), UserAgent: "imagetest-test"}
+	d, err := NewDriver(Config{Host: "127.0.0.1", SSHPort: int32(port), SSHKey: key, KnownHosts: known, LockPath: "/var/lock/imagetest/gpu", Registry: reg})
 	require.NoError(t, err)
 
 	err = d.Setup(t.Context())
@@ -224,6 +237,7 @@ func TestSetupSSHConnectionError(t *testing.T) {
 	// The host was loaded, so Diagnose can still try the on_failure
 	// commands. No lock was taken and nothing was pushed on the stack.
 	assert.NotNil(t, d.host)
+	assert.Equal(t, reg, d.host.Registry, "the host loads images with the driver's keychain and user agent")
 	assert.Nil(t, d.releaseLock)
 	require.NoError(t, d.Teardown(t.Context()))
 }
