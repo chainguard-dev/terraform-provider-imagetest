@@ -3523,3 +3523,59 @@ func TestPullImageBearerRedirectAuthority(t *testing.T) {
 		t.Errorf("load requests = %d, want 0", d.loadRequests)
 	}
 }
+
+// TestLoadImageNestedIndexLimits serves an image under a chain of
+// indexes, each listing the next with no platform, and checks that a load
+// follows a chain up to maxIndexDepth, and refuses one deeper, or one past
+// the walk's manifest count, before it sends Docker anything.
+func TestLoadImageNestedIndexLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		indexes   int   // the chain's indexes, the outermost included
+		manifests int   // maxIndexManifests for the case; 0 keeps it
+		bytes     int64 // maxIndexBytes for the case; 0 keeps it
+		wantErr   string
+	}{
+		{name: "at the depth limit", indexes: maxIndexDepth + 1},
+		{name: "past the depth limit", indexes: maxIndexDepth + 2, wantErr: fmt.Sprintf("nests indexes more than %d deep", maxIndexDepth)},
+		{name: "past the manifest count", indexes: 3, manifests: 2, wantErr: "read more than 2 manifests"},
+		{name: "past the byte count", indexes: 3, bytes: 400, wantErr: "or 400 bytes of them"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.bytes > 0 {
+				orig := maxIndexBytes
+				maxIndexBytes = tc.bytes
+				t.Cleanup(func() { maxIndexBytes = orig })
+			}
+			if tc.manifests > 0 {
+				orig := maxIndexManifests
+				maxIndexManifests = tc.manifests
+				t.Cleanup(func() { maxIndexManifests = orig })
+			}
+			repo, serve := rawManifestRepo(t)
+			config, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+			desc := pushRawImageEdited(t, repo, serve, nil, config, layers...)
+			for range tc.indexes {
+				b, err := json.Marshal(ocispec.Index{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{desc}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				desc = serve(types.OCIImageIndex, b)
+			}
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+			err := loadImage(t.Context(), fakeDaemonClient(t, d), repo.Digest(desc.Digest.String()), Registry{})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("loadImage() = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+			}
+			if d.loadRequests != 0 {
+				t.Errorf("load requests = %d, want 0", d.loadRequests)
+			}
+		})
+	}
+}

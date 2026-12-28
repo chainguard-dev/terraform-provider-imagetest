@@ -870,7 +870,7 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}
-	img, err := imageFromIndex(idx, platform)
+	img, err := imageFromIndex(idx, platform, &indexWalk{})
 	if err != nil {
 		return nil, fmt.Errorf("selecting %s for the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
 	}
@@ -940,8 +940,11 @@ var errNotRunnable = errors.New("not a runnable image")
 // type that is not an image or an index, and any image manifest whose
 // config is not an image config (see isRunnable), without parsing that
 // config. A child the index lists with no platform is chosen only by its
-// config.
-func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Image, error) {
+// config. walk bounds the selection as a whole (see indexWalk).
+func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform, walk *indexWalk) (ggcrv1.Image, error) {
+	if err := walk.read(idx); err != nil {
+		return nil, err
+	}
 	m, err := idx.IndexManifest()
 	if err != nil {
 		return nil, err
@@ -952,6 +955,9 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Im
 		case desc.MediaType.IsImage():
 			img, err := idx.Image(desc.Digest)
 			if err != nil {
+				return nil, err
+			}
+			if err := walk.read(img); err != nil {
 				return nil, err
 			}
 			if err := isRunnable(img); errors.Is(err, errNotRunnable) {
@@ -971,11 +977,16 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Im
 			}
 			return img, nil
 		case desc.MediaType.IsIndex():
+			if walk.depth+1 > maxIndexDepth {
+				return nil, fmt.Errorf("refusing %s: it nests indexes more than %d deep", desc.Digest, maxIndexDepth)
+			}
 			child, err := idx.ImageIndex(desc.Digest)
 			if err != nil {
 				return nil, err
 			}
-			img, err := imageFromIndex(child, platform)
+			walk.depth++
+			img, err := imageFromIndex(child, platform, walk)
+			walk.depth--
 			if errors.Is(err, errNoMatch) {
 				continue
 			}
@@ -987,6 +998,42 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Im
 		err = fmt.Errorf("%w; skipped %s", err, strings.Join(skipped, ", "))
 	}
 	return nil, err
+}
+
+// maxIndexDepth is how deep a load follows indexes nested in the one it
+// reads, and maxIndexManifests and maxIndexBytes are how many manifests,
+// indexes and images, and how many bytes of them, it reads to select one
+// image from an index. maxManifestBytes caps each manifest, but not the
+// walk: each index stays parsed while its children are read, and a
+// registry can nest one index in another, or list many, without end.
+// Docker's pull follows no nested index; multi-platform images list a few
+// dozen manifests at most. Tests lower these.
+var (
+	maxIndexDepth           = 4
+	maxIndexManifests       = 256
+	maxIndexBytes     int64 = 16 << 20
+)
+
+// indexWalk counts what imageFromIndex reads for one selection.
+type indexWalk struct {
+	depth     int // indexes below the first
+	manifests int
+	bytes     int64
+}
+
+// read counts m's manifest, which go-containerregistry has already read
+// whole, and returns an error once the walk is past its limits.
+func (w *indexWalk) read(m interface{ RawManifest() ([]byte, error) }) error {
+	raw, err := m.RawManifest()
+	if err != nil {
+		return err
+	}
+	w.manifests++
+	w.bytes += int64(len(raw))
+	if w.manifests > maxIndexManifests || w.bytes > maxIndexBytes {
+		return fmt.Errorf("refusing the index: selecting an image from it read more than %d manifests or %d bytes of them", maxIndexManifests, maxIndexBytes)
+	}
+	return nil
 }
 
 // selectManifest returns the descriptors of an index that may run on
