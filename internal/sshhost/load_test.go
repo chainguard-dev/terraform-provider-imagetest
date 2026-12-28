@@ -3579,3 +3579,57 @@ func TestLoadImageNestedIndexLimits(t *testing.T) {
 		})
 	}
 }
+
+// TestIsManifestRequest checks that only /v2/<name>/manifests/<reference>
+// paths are manifest reads, not the blob paths of a repository with a
+// "manifests" component in its name.
+func TestIsManifestRequest(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/v2/imagetest/image/manifests/latest":        true,
+		"/v2/acme/manifests/app/manifests/sha256:abc": true,
+		"/v2/manifests/manifests/latest":              true,
+		"/v2/acme/manifests/app/blobs/sha256:abc":     false,
+		"/v2/manifests/blobs/sha256:abc":              false,
+		"/v2/imagetest/image/blobs/sha256:abc":        false,
+		"/v2/manifests/latest":                        false,
+		"/token":                                      false,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://registry.example"+path, nil)
+		if got := isManifestRequest(req); got != want {
+			t.Errorf("isManifestRequest(%s) = %t, want %t", path, got, want)
+		}
+	}
+}
+
+// TestRegistryGuardTokenBackToRegistry checks that a hop carrying the
+// registry's Authorization header is let through when a CDN redirects it
+// back to the registry's own origin, and refused at another authority.
+func TestRegistryGuardTokenBackToRegistry(t *testing.T) {
+	sent := 0
+	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		sent++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})}
+	hop := func(prev *http.Request, target string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.Host = ""
+		r.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect, Request: prev}
+		return r
+	}
+	first := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/imagetest/image/blobs/sha256:abc", nil)
+	first.Host = ""
+	first.Header.Set("Authorization", "Bearer placeholder")
+	cdn := hop(first, "https://cdn.example/blob")
+	for target, wantErr := range map[string]bool{
+		"https://registry.example/v2/imagetest/image/blobs/sha256:abc?x=1": false,
+		"https://registry.example:443/v2/imagetest/image/blobs/sha256:abc": true,
+	} {
+		back := hop(cdn, target)
+		back.Header.Set("Authorization", "Bearer placeholder")
+		sent = 0
+		_, err := g.RoundTrip(back)
+		if (err != nil) != wantErr || (sent == 1) == wantErr {
+			t.Errorf("hop back to %s: err = %v, sent = %d; want refused: %t", target, err, sent, wantErr)
+		}
+	}
+}

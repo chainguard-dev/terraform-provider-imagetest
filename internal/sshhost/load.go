@@ -282,10 +282,13 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// effective port. So a redirect from https://registry.example to
 	// https://registry.example:443 carries the token, under a Host header a
 	// gateway can route to another backend. A request carrying credentials
-	// never follows a redirect to another origin or Host authority.
-	if prev := req.Response; prev != nil && prev.Request != nil && req.Header.Get("Authorization") != "" &&
-		(!sameOrigin(prev.Request.URL, req.URL) || !sameAuthority(sentAuthority(prev.Request), sentAuthority(req))) {
-		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would send the registry's Authorization header to another authority", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
+	// is sent by a redirect only to the origin and Host authority the
+	// chain's first request went to: a hop back to the registry from a CDN
+	// keeps working. A realm the registry's challenge names directly (not a
+	// redirect) is the registry's choice, and out of this check's scope.
+	if first := firstRequest(req); first != req && req.Header.Get("Authorization") != "" &&
+		(!sameOrigin(first.URL, req.URL) || !sameAuthority(sentAuthority(first), sentAuthority(req))) {
+		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would send the registry's Authorization header to another authority", guardOrigin(first.URL), guardOrigin(req.URL)))
 	}
 	// net/http sets Referer on each redirect's request to the URL before
 	// it, query and all, unless that one was HTTPS and this one is not. A
@@ -387,13 +390,24 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 var maxManifestBytes int64 = 4 << 20
 
 // isManifestRequest reports whether req, or the request a redirect sent it
-// on from, reads a manifest: its path is /v2/<name>/manifests/<reference>.
+// on from, reads a manifest: its path is /v2/<name>/manifests/<reference>,
+// where a reference, a tag or digest, has no slash. A repository name can
+// hold a "manifests" component (acme/manifests/app), so its blob paths
+// (/v2/acme/manifests/app/blobs/...) are not manifest reads.
 func isManifestRequest(req *http.Request) bool {
+	p := firstRequest(req).URL.Path
+	i := strings.LastIndex(p, "/manifests/")
+	return strings.HasPrefix(p, "/v2/") && i > len("/v2") && !strings.Contains(p[i+len("/manifests/"):], "/")
+}
+
+// firstRequest returns the request that began req's redirect chain, req
+// itself when no redirect sent it.
+func firstRequest(req *http.Request) *http.Request {
 	r := req
 	for r.Response != nil && r.Response.Request != nil {
 		r = r.Response.Request
 	}
-	return strings.HasPrefix(r.URL.Path, "/v2/") && strings.Contains(r.URL.Path, "/manifests/")
+	return r
 }
 
 // limitManifest refuses resp, a manifest read's 200 response, if it
@@ -403,9 +417,12 @@ func isManifestRequest(req *http.Request) bool {
 func limitManifest(req *http.Request, resp *http.Response) (*http.Response, error) {
 	if resp.ContentLength > maxManifestBytes {
 		_ = resp.Body.Close()
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d a load reads", guardOrigin(req.URL), resp.ContentLength, maxManifestBytes)
 	}
-	resp.Body = &cappedBody{rc: resp.Body, left: maxManifestBytes, origin: guardOrigin(req.URL)}
+	resp.Body = &cappedBody{rc: resp.Body, left: maxManifestBytes, limit: maxManifestBytes, origin: guardOrigin(req.URL)}
 	return resp, nil
 }
 
@@ -413,12 +430,13 @@ func limitManifest(req *http.Request, resp *http.Response) (*http.Response, erro
 type cappedBody struct {
 	rc     io.ReadCloser
 	left   int64
+	limit  int64 // the cap left started at, for the error
 	origin string
 }
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, maxManifestBytes)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, b.limit)
 	}
 	if int64(len(p)) > b.left+1 {
 		p = p[:b.left+1]
@@ -426,7 +444,7 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	b.left -= int64(n)
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, maxManifestBytes)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, b.limit)
 	}
 	return n, err
 }
