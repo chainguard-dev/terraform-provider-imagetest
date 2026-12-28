@@ -147,8 +147,12 @@ func TestAccTestsResourceSSHLoadImages(t *testing.T) {
 	canary, canaryAuth := serveCanary(t)
 	// Docker's config, which a load falls back to without the provider's
 	// keychain, must hold no credential for the canary's registry.
-	if auth, err := dockerauth.Keychain.Resolve(canary.Context()); err != nil || auth != authn.Anonymous {
-		t.Fatalf("Docker's config resolves %s to %v (err %v), want anonymous", canary.RegistryStr(), auth, err)
+	// The authenticator is never printed: a configured helper could
+	// answer with a real credential.
+	if auth, err := dockerauth.Keychain.Resolve(canary.Context()); err != nil {
+		t.Fatalf("resolving %s from Docker's config: %v", canary.RegistryStr(), err)
+	} else if auth != authn.Anonymous {
+		t.Fatalf("Docker's config returned a credential for %s, want none", canary.RegistryStr())
 	}
 	egress := listenEgressCanary(t)
 

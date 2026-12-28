@@ -15,22 +15,28 @@ import (
 // (remote.DefaultTransport) that sends plain HTTP only to a loopback
 // address.
 //
-// go-containerregistry falls back to plain HTTP when HTTPS fails for a
-// registry on a private (RFC 1918) address, a *.local or *.localhost name,
-// or one marked name.Insecure, and its basic and token transports then send
+// go-containerregistry falls back to plain HTTP when HTTPS fails only for a
+// registry named localhost, a *.localhost name, 127.0.0.1, [::1], a private
+// (RFC 1918) address, or one marked name.Insecure, and its basic and token
+// transports then send
 // the caller's credentials in the clear. Docker pulls over plain HTTP by
 // default only from a loopback registry (moby daemon/pkg/registry/config.go
 // lists 127.0.0.0/8 as its only default insecure range), and it judges that
 // by the address the name resolves to. This transport does the same: a
 // plain HTTP request is dialed only to an address that is loopback once
-// resolved, checked as the connection is made, so a name that resolves to a
-// loopback address (localhost, a *.localhost name, or a *.local name mapped
-// to 127.0.0.1 in /etc/hosts, as the provider's local registry setups use)
-// keeps working, and any other address is refused before a byte is sent.
+// resolved, checked as the connection is made, so of the registries
+// go-containerregistry tries plain HTTP for, those that resolve to loopback
+// (localhost, a *.localhost name, 127.0.0.1, [::1]) keep working, and any
+// other address is refused before a byte is sent. A registry that
+// go-containerregistry reads only over HTTPS, such as 127.0.0.2 or a *.local
+// name, gets no plain HTTP here either.
 // Plain HTTP also skips any proxy (HTTP_PROXY), which would otherwise
 // receive the request, credentials and all, in the clear.
 //
-// HTTPS requests are sent as remote.DefaultTransport sends them.
+// HTTPS requests are sent as remote.DefaultTransport sends them. No request
+// carries a Referer: net/http sets one on each redirect to the URL before
+// it, so a signed blob URL that redirects on would hand the next host its
+// signature, and a registry has no use for one.
 func New() http.RoundTripper { return newRegistryTransport() }
 
 func newRegistryTransport() *transport {
@@ -71,6 +77,10 @@ type transport struct {
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if _, ok := req.Header["Referer"]; ok {
+		req = req.Clone(req.Context())
+		req.Header.Del("Referer")
+	}
 	if req.URL.Scheme == "http" {
 		return t.plain.RoundTrip(req)
 	}
