@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -379,6 +380,12 @@ const maxTokenResponseBytes = 1 << 20
 // refresh token of its own, which redactURLQueries can't see in a JSON field.
 // The status stays, so it still reaches the error.
 func tokenResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+	// A redirect net/http follows, its Location already checked: the body
+	// is discarded unread, so it is replaced unread, whatever its size.
+	if isFollowedRedirect(resp.StatusCode) && resp.Header.Get("Location") != "" {
+		replaceBody(resp, withheldTokenBody, "text/plain; charset=utf-8")
+		return resp, nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
 	_ = resp.Body.Close()
 	if err != nil {
@@ -493,10 +500,12 @@ func sameOrigin(a, b *url.URL) bool {
 func dialOrigin(u *url.URL) (string, bool) {
 	scheme := strings.ToLower(u.Scheme)
 	// An IP literal is dialed as it is, in its canonical form; IDNA's
-	// lookup profile would refuse an IPv6 literal's colons.
+	// lookup profile would refuse an IPv6 literal's colons. netip keeps an
+	// IPv4-mapped IPv6 address in its own form: it is a different HTTP
+	// authority from the IPv4 address, which a proxy can route elsewhere.
 	var host string
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
-		host = ip.String()
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+		host = addr.String()
 	} else {
 		h, err := idna.Lookup.ToASCII(u.Hostname())
 		if err != nil || h == "" {

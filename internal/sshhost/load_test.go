@@ -2043,6 +2043,19 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
+		// The same address as an IPv4-mapped IPv6 literal: another HTTP
+		// authority, which a proxy can route to another service. The test
+		// registry's private address also trips go-containerregistry's own
+		// realm check, so any error does; TestSameOrigin checks the guard's
+		// side, and the count below that the other authority gets nothing.
+		{name: "token redirect to the IPv4-mapped address", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				h, port, _ := net.SplitHostPort(host)
+				http.Redirect(w, r, "https://[::ffff:"+h+"]:"+port+"/token", http.StatusTemporaryRedirect)
+				return
+			}
+			bearer(w, "/token")
+		}},
 		// A redirect status without a Location, which net/http returns as
 		// it is, its body echoing the refresh token.
 		{name: "token 307 without a Location echoing the refresh token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
@@ -3009,6 +3022,8 @@ func TestSameOrigin(t *testing.T) {
 		{"https://[2001:db8::1]/token", "https://[2001:db8::1]/oauth/token", true},
 		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]:443/token", true},
 		{"https://[2001:db8::1]/token", "https://[2001:db8::2]/token", false},
+		// An IPv4-mapped IPv6 address is another HTTP authority.
+		{"https://192.0.2.1/token", "https://[::ffff:192.0.2.1]/token", false},
 		{"https://registry.example/token", "http://registry.example/token", false},
 		// strings.EqualFold matches the medial and final sigma; DNS
 		// lookups don't.
@@ -3028,5 +3043,33 @@ func TestSameOrigin(t *testing.T) {
 		if got := sameOrigin(a, b); got != tc.want {
 			t.Errorf("sameOrigin(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
 		}
+	}
+}
+
+// TestRegistryGuardFollowedTokenRedirectBody checks that a token exchange's
+// followed redirect keeps its status and Location, and has its body
+// replaced unread: one over the token response cap still redirects.
+func TestRegistryGuardFollowedTokenRedirectBody(t *testing.T) {
+	big := strings.Repeat("x", maxTokenResponseBytes+10)
+	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Location", "/token/")
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: h, Body: io.NopCloser(strings.NewReader(big)), Request: r}, nil
+	})}
+	req := httptest.NewRequest(http.MethodPost, "https://registry.example.com/token", strings.NewReader("grant_type=refresh_token&refresh_token=placeholder"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := g.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip() = %v", err)
+	}
+	if resp.StatusCode != http.StatusTemporaryRedirect || resp.Header.Get("Location") != "/token/" {
+		t.Errorf("status, Location = %d, %q, want 307, /token/", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != withheldTokenBody {
+		t.Errorf("body = %.40q, want the withheld message", got)
 	}
 }
