@@ -93,6 +93,8 @@ type fakeDaemon struct {
 	loads     int
 	loadBytes int64
 	loadedTar map[string]bool // tar entry names of the last load
+	// loadedArchive is the last load's archive, byte for byte.
+	loadedArchive []byte
 
 	// pullAuth holds the X-Registry-Auth header of each pull
 	// (/images/create) the daemon received, which it answers with success.
@@ -223,7 +225,8 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 		_ = rc.Flush()
 		return
 	}
-	counted := &countingReader{r: r.Body}
+	var archive bytes.Buffer
+	counted := &countingReader{r: io.TeeReader(r.Body, &archive)}
 	tr := tar.NewReader(counted)
 	files := map[string][]byte{}
 	entries := map[string]bool{}
@@ -254,6 +257,7 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 	d.loads++
 	d.loadBytes = counted.n.Load()
 	d.loadedTar = entries
+	d.loadedArchive = archive.Bytes()
 
 	if d.failLoad != "" {
 		_, _ = fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`+"\n", d.failLoad, d.failLoad)
@@ -831,6 +835,17 @@ func TestLoadImageRegistryKeychain(t *testing.T) {
 	// is never asked to pull.
 	if len(d.credHeaders) != 0 || len(d.pullAuth) != 0 {
 		t.Errorf("daemon received credential headers %q and %d pulls, want none", d.credHeaders, len(d.pullAuth))
+	}
+	// Nor does the archive the daemon loads: not the password, nor the
+	// Basic credential it is sent as.
+	basic := base64.StdEncoding.EncodeToString([]byte("imagetest:sandbox-secret"))
+	if len(d.loadedArchive) == 0 {
+		t.Fatal("the daemon recorded no load archive")
+	}
+	for _, secret := range []string{"sandbox-secret", basic} {
+		if bytes.Contains(d.loadedArchive, []byte(secret)) {
+			t.Errorf("the load archive carries the registry credential %q", secret)
+		}
 	}
 }
 
