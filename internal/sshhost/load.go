@@ -252,6 +252,15 @@ type registryGuard struct {
 	crossHost *crossHostTokens
 }
 
+// GuardTransport returns inner, normally registrytransport.New's, behind
+// the checks a load's registry reads get (see registryGuard). The
+// provider's shared pusher and puller send through it too, so bundling,
+// publishing and test image reads get the same redirect, body and token
+// response handling as a load.
+func GuardTransport(inner http.RoundTripper) http.RoundTripper {
+	return registryGuard{inner: inner, crossHost: &crossHostTokens{}}
+}
+
 // crossHostTokens lets a redirected read carry the token its destination's
 // own challenge asked for, and no other. go-containerregistry answers a
 // Bearer challenge from a registry a read was redirected to
@@ -499,7 +508,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return refuse(errors.New("refusing a registry request whose URL has no host"))
 	}
 	if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
-		return refuse(fmt.Errorf("refusing %s over plain HTTP: a load reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", guardOrigin(req.URL)))
+		return refuse(fmt.Errorf("refusing %s over plain HTTP: the provider reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", guardOrigin(req.URL)))
 	}
 	// net/http sets Response on each redirect's request to the response that
 	// redirected it, whose Request is the hop before.
@@ -589,7 +598,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			// error that names no target URL to redact.
 			if next.Scheme != "https" && (next.Scheme != "http" || !isLoopback(next.Hostname())) {
 				_ = resp.Body.Close()
-				return nil, fmt.Errorf("refusing the redirect from %s to %s: a load reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
+				return nil, fmt.Errorf("refusing the redirect from %s to %s: the provider reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
 			}
 			// A hostless target ("https:/bucket/key?sig=...") fails in
 			// net/http with an error that quotes it; refused here, the
@@ -683,7 +692,7 @@ func limitManifest(req *http.Request, resp *http.Response) (*http.Response, erro
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
-		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d a load reads: %w", guardOrigin(req.URL), resp.ContentLength, limit, errManifestTooLarge)
+		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d the provider reads: %w", guardOrigin(req.URL), resp.ContentLength, limit, errManifestTooLarge)
 	}
 	resp.Body = &cappedBody{rc: resp.Body, left: limit, limit: limit, origin: guardOrigin(req.URL)}
 	return resp, nil
@@ -721,7 +730,7 @@ type cappedBody struct {
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads: %w", b.origin, b.limit, errManifestTooLarge)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes the provider reads: %w", b.origin, b.limit, errManifestTooLarge)
 	}
 	if int64(len(p)) > b.left+1 {
 		p = p[:b.left+1]
@@ -729,7 +738,7 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	b.left -= int64(n)
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads: %w", b.origin, b.limit, errManifestTooLarge)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes the provider reads: %w", b.origin, b.limit, errManifestTooLarge)
 	}
 	return n, err
 }
@@ -1123,9 +1132,12 @@ func guardOrigin(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
-// isLoopback reports whether host is localhost or a loopback address.
+// isLoopback reports whether host is localhost, a *.localhost name (RFC
+// 6761 reserves both for loopback) or a loopback address. The transport
+// under the guard (registrytransport.New) dials plain HTTP only to an
+// address that is loopback once resolved, whatever the name.
 func isLoopback(host string) bool {
-	if host == "localhost" {
+	if h := strings.ToLower(host); h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)

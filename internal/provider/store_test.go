@@ -322,7 +322,7 @@ func TestRegistryOptionsRefusePlainHTTPOffLoopback(t *testing.T) {
 	kc := registryKeychainFor(ref.Context().RegistryStr())
 	_, err = remote.Get(ref, append(newRegistryOptions(kc), remote.WithContext(t.Context()))...)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only to a loopback address")
+	assert.Contains(t, err.Error(), "loopback address")
 	assert.Zero(t, reqs.Load(), "the registry received a request over plain HTTP")
 }
 
@@ -353,4 +353,62 @@ func TestNewProviderStoreEntrypointContext(t *testing.T) {
 	if p, running := dockerauthtest.StillRunning(t, pid); running {
 		t.Errorf("the credential helper (pid %d) still runs after the store returned", p)
 	}
+}
+
+// TestRegistryTransportTokenRedirectKeepsBody sends an OAuth token POST,
+// refresh token in its body, through the shared registry transport to a
+// token endpoint that answers with a 307 to another authority. net/http
+// would resend the body there; the transport must refuse the redirect
+// first. go-containerregistry's own realm redirect check lets such a
+// redirect through to another public HTTPS host, so it is no guard here.
+func TestRegistryTransportTokenRedirectKeepsBody(t *testing.T) {
+	const refresh = "synthetic-refresh-token-a1b2c3"
+	var leaked atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b, _ := io.ReadAll(r.Body); strings.Contains(string(b), refresh) {
+			leaked.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &http.Client{Transport: registryTransport}
+	resp, err := client.Post(srv.URL+"/token", "application/x-www-form-urlencoded",
+		strings.NewReader("grant_type=refresh_token&refresh_token="+refresh))
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "resend the request's body")
+	assert.Zero(t, leaked.Load(), "the refresh token followed the redirect to another authority")
+}
+
+// TestRegistryOptionsWithholdSignedErrorBody reads, through the shared
+// registry options, a manifest the registry redirects to a signed object
+// store URL, whose error body repeats the URL's signature. The provider's
+// error must not quote it.
+func TestRegistryOptionsWithholdSignedErrorBody(t *testing.T) {
+	const sig = "synthetic-signature-d4e5f6"
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Resource>"+r.URL.Path+"?"+r.URL.RawQuery+"</Resource></Error>")
+	}))
+	t.Cleanup(store.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/" {
+			return
+		}
+		http.Redirect(w, r, store.URL+"/bucket/manifest?X-Amz-Signature="+sig, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	ref, err := name.ParseReference(strings.TrimPrefix(srv.URL, "http://") + "/private/image:latest")
+	require.NoError(t, err)
+	_, err = remote.Get(ref, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), sig)
 }

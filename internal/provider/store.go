@@ -18,6 +18,7 @@ import (
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/registrytransport"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -116,8 +117,12 @@ const userAgent = "terraform-provider-imagetest"
 // registryTransport carries every request of the shared pusher and puller.
 // It sends plain HTTP only to a loopback address (see registrytransport.New),
 // so bundling, publishing and test image reads never send a registry
-// credential in the clear.
-var registryTransport = registrytransport.New()
+// credential in the clear, and it has the checks a load's reads have
+// (sshhost.GuardTransport): a request body, such as an OAuth token
+// request's refresh token, never follows a redirect to another origin, and
+// an error response that can repeat a signed URL's query or a credential
+// has its body withheld.
+var registryTransport = sshhost.GuardTransport(registrytransport.New())
 
 // newRegistryOptions are the provider's registry options before the shared
 // pusher and puller are added: its keychain, user agent and transport. The ssh

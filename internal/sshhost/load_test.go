@@ -4229,3 +4229,25 @@ func TestAnonymousExchangeChain(t *testing.T) {
 		}
 	}
 }
+
+// TestIsLoopback checks the names and addresses the guard lets a read use
+// plain HTTP for; the transport under it still dials plain HTTP only to an
+// address that resolves to loopback.
+func TestIsLoopback(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost":            true,
+		"LocalHost":            true,
+		"registry.localhost":   true,
+		"127.0.0.1":            true,
+		"127.0.0.2":            true,
+		"::1":                  true,
+		"localhost.example":    false,
+		"notlocalhost":         false,
+		"10.0.0.1":             false,
+		"registry.example.com": false,
+	} {
+		if got := isLoopback(host); got != want {
+			t.Errorf("isLoopback(%q) = %t, want %t", host, got, want)
+		}
+	}
+}
