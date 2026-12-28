@@ -3562,8 +3562,20 @@ func TestLoadImageNestedIndexLimits(t *testing.T) {
 				}
 				desc = serve(types.OCIImageIndex, b)
 			}
+			var gets atomic.Int32
+			orig := registryTransport
+			t.Cleanup(func() { registryTransport = orig })
+			registryTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if isManifestRequest(r) && r.Method == http.MethodGet {
+					gets.Add(1)
+				}
+				return orig.RoundTrip(r)
+			})
 			d := &fakeDaemon{arch: "amd64", store: classicStore}
 			err := loadImage(t.Context(), fakeDaemonClient(t, d), repo.Digest(desc.Digest.String()), Registry{})
+			if tc.manifests > 0 && int(gets.Load()) > tc.manifests {
+				t.Errorf("manifest reads = %d, want at most %d", gets.Load(), tc.manifests)
+			}
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("loadImage() = %v", err)
@@ -3630,6 +3642,206 @@ func TestRegistryGuardTokenBackToRegistry(t *testing.T) {
 		_, err := g.RoundTrip(back)
 		if (err != nil) != wantErr || (sent == 1) == wantErr {
 			t.Errorf("hop back to %s: err = %v, sent = %d; want refused: %t", target, err, sent, wantErr)
+		}
+	}
+}
+
+// TestRemoteGetRedirectedRegistryToken has a registry redirect an
+// authorized manifest read to a mirror that answers with its own bearer
+// challenge, and checks that the mirror gets the token its own anonymous
+// exchange issued, while the registry's token never reaches it.
+func TestRemoteGetRedirectedRegistryToken(t *testing.T) {
+	const regHost, mirrorHost = "registry.example", "mirror.example"
+	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[]}`)
+	var leaked, served atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch r.Host {
+		case regHost:
+			switch {
+			case r.URL.Path == "/token":
+				if u, p, ok := r.BasicAuth(); !ok || u != "user" || p != "secret" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = io.WriteString(w, `{"token":"placeholder-registry-token"}`)
+			case auth != "Bearer placeholder-registry-token":
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+regHost+`/token",service="imagetest"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			default:
+				http.Redirect(w, r, "https://"+mirrorHost+r.URL.Path, http.StatusTemporaryRedirect)
+			}
+		case mirrorHost:
+			if strings.Contains(auth, "placeholder-registry-token") || strings.HasPrefix(auth, "Basic ") {
+				leaked.Add(1)
+			}
+			switch {
+			case r.URL.Path == "/token":
+				if auth != "" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_, _ = io.WriteString(w, `{"token":"placeholder-mirror-token"}`)
+			case auth != "Bearer placeholder-mirror-token":
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+mirrorHost+`/token",service="mirror",scope="repository:imagetest/image:pull"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			default:
+				served.Add(1)
+				w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+				w.Header().Set("Docker-Content-Digest", sha256Digest(manifest))
+				_, _ = w.Write(manifest)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	orig := registryTransport
+	t.Cleanup(func() { registryTransport = orig })
+	registryTransport = &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("this registry serves no plain HTTP")
+		},
+		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own server
+			return d.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+	ref, err := name.ParseReference(regHost + "/imagetest/image:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}
+	desc, err := remote.Get(ref, Registry{Keychain: kc}.options(t.Context())...)
+	if err != nil {
+		t.Fatalf("remote.Get() = %v", err)
+	}
+	if !bytes.Equal(desc.Manifest, manifest) || served.Load() != 1 {
+		t.Errorf("remote.Get() read %q, mirror served %d times; want the mirror's manifest once", desc.Manifest, served.Load())
+	}
+	if n := leaked.Load(); n != 0 {
+		t.Errorf("the mirror received the registry's credentials %d times, want none", n)
+	}
+}
+
+// TestRegistryGuardAnonymousToken checks that a redirected request may
+// carry only a bearer token an anonymous exchange issued through the same
+// guard, not one a credentialed exchange issued.
+func TestRegistryGuardAnonymousToken(t *testing.T) {
+	inner := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{}`
+		if r.URL.Path == "/token" {
+			body = `{"token":"` + r.URL.Query().Get("service") + `-token"}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	g := registryGuard{inner: inner, issued: &anonymousTokens{}}
+	exchange := func(service, auth string) {
+		r := httptest.NewRequest(http.MethodGet, "https://"+service+".example/token?scope=x&service="+service, nil)
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		resp, err := g.RoundTrip(r)
+		if err != nil {
+			t.Fatalf("token exchange for %s: %v", service, err)
+		}
+		_ = resp.Body.Close()
+	}
+	exchange("mirror", "")
+	exchange("registry", "Basic dXNlcjpzZWNyZXQ=")
+	redirected := func(tok string) error {
+		first := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/imagetest/image/manifests/latest", nil)
+		first.Host = ""
+		r := httptest.NewRequest(http.MethodGet, "https://mirror.example/v2/imagetest/image/manifests/latest", nil)
+		r.Host = ""
+		r.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect, Request: first}
+		r.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := g.RoundTrip(r)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	if err := redirected("mirror-token"); err != nil {
+		t.Errorf("the mirror's anonymous token: %v, want it sent", err)
+	}
+	if err := redirected("registry-token"); err == nil || !strings.Contains(err.Error(), "another authority") {
+		t.Errorf("the registry's credentialed token: %v, want it refused", err)
+	}
+}
+
+// TestLoadImageIndexConflictingDescriptors serves an index that lists one
+// digest, an arm64 index, both as that index and as an amd64 image, and
+// checks that an amd64 load refuses it after reading the root and that one
+// child, before go-containerregistry could follow the child as an index,
+// and sends Docker nothing.
+func TestLoadImageIndexConflictingDescriptors(t *testing.T) {
+	repo, serve := rawManifestRepo(t)
+	config, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+	img := pushRawImageEdited(t, repo, serve, nil, config, layers...)
+	img.Platform = &ocispec.Platform{OS: "linux", Architecture: "amd64"}
+	inner, err := json.Marshal(ocispec.Index{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{img}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := serve(types.OCIImageIndex, inner)
+	asIndex, asImage := child, child
+	asIndex.Platform = &ocispec.Platform{OS: "linux", Architecture: "arm64"}
+	asImage.MediaType = ocispec.MediaTypeImageManifest
+	asImage.Platform = &ocispec.Platform{OS: "linux", Architecture: "amd64"}
+	outer, err := json.Marshal(ocispec.Index{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{asIndex, asImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := serve(types.OCIImageIndex, outer)
+	var reads sync.Map
+	orig := registryTransport
+	t.Cleanup(func() { registryTransport = orig })
+	registryTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if _, d, ok := strings.Cut(r.URL.Path, "/manifests/"); ok && r.Method == http.MethodGet {
+			reads.Store(d, true)
+		}
+		return orig.RoundTrip(r)
+	})
+	d := &fakeDaemon{arch: "amd64", store: classicStore}
+	err = loadImage(t.Context(), fakeDaemonClient(t, d), repo.Digest(root.Digest.String()), Registry{})
+	if err == nil || !strings.Contains(err.Error(), "the index lists it as "+ocispec.MediaTypeImageManifest) {
+		t.Fatalf("loadImage() = %v, want the conflicting descriptor refused", err)
+	}
+	if _, ok := reads.Load(img.Digest.String()); ok {
+		t.Errorf("the load read the nested image manifest %s, want it unread", img.Digest)
+	}
+	if d.loadRequests != 0 {
+		t.Errorf("load requests = %d, want 0", d.loadRequests)
+	}
+}
+
+// TestAnonymousExchangeChain checks that a token exchange is anonymous only
+// when no request of its redirect chain carried a credential: a Basic GET
+// redirected on with no header, or an OAuth POST a 302 turned into a GET,
+// is not.
+func TestAnonymousExchangeChain(t *testing.T) {
+	hop := func(prev *http.Request, target string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.Response = &http.Response{StatusCode: http.StatusFound, Request: prev}
+		return r
+	}
+	basic := httptest.NewRequest(http.MethodGet, "https://registry.example/token?scope=x&service=registry", nil)
+	basic.SetBasicAuth("user", "secret")
+	post := httptest.NewRequest(http.MethodPost, "https://registry.example/token", strings.NewReader("grant_type=refresh_token&refresh_token=placeholder"))
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	plain := httptest.NewRequest(http.MethodGet, "https://mirror.example/token?scope=x&service=mirror", nil)
+	for name, tc := range map[string]struct {
+		req  *http.Request
+		want bool
+	}{
+		"anonymous GET":                     {plain, true},
+		"anonymous GET, redirected":         {hop(plain, "https://cdn.example/token?scope=x&service=mirror"), true},
+		"Basic GET, redirected bare":        {hop(basic, "https://other.example/token?scope=x&service=registry"), false},
+		"OAuth POST, redirected into a GET": {hop(post, "https://other.example/token"), false},
+	} {
+		if got := anonymousExchange(tc.req); got != tc.want {
+			t.Errorf("%s: anonymousExchange() = %t, want %t", name, got, tc.want)
 		}
 	}
 }

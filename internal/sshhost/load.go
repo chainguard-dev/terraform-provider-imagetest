@@ -238,7 +238,56 @@ const maxRedirects = 10
 // signature. A token exchange's response keeps its body only when it is
 // 200 OK with a token (tokenResponse); an error keeps only its codes, since
 // a token service's body can repeat the refresh token it was sent.
-type registryGuard struct{ inner http.RoundTripper }
+//
+// issued holds the tokens token exchanges sent with no credential returned
+// during the guard's reads (see anonymousTokens); nil records none.
+type registryGuard struct {
+	inner  http.RoundTripper
+	issued *anonymousTokens
+}
+
+// anonymousTokens are bearer tokens a token service issued to an exchange
+// that carried no credential: go-containerregistry's per-host exchange for
+// a registry a read was redirected to (handleCrossHostChallenge), which
+// sends no Authorization header. Such a token holds no credential of the
+// caller's, so the redirect check lets it reach that other authority.
+type anonymousTokens struct {
+	mu     sync.Mutex
+	tokens map[string]bool
+}
+
+// maxAnonymousTokens bounds how many tokens one guard records.
+const maxAnonymousTokens = 64
+
+func (a *anonymousTokens) add(tok string) {
+	if a == nil || tok == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.tokens == nil {
+		a.tokens = map[string]bool{}
+	}
+	if len(a.tokens) < maxAnonymousTokens {
+		a.tokens[tok] = true
+	}
+}
+
+// carries reports whether req's Authorization header is exactly a Bearer
+// header for one of a's tokens.
+func (a *anonymousTokens) carries(req *http.Request) bool {
+	if a == nil {
+		return false
+	}
+	vals := req.Header.Values("Authorization")
+	tok, ok := strings.CutPrefix(strings.Join(vals, ""), "Bearer ")
+	if len(vals) != 1 || !ok {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tokens[tok]
+}
 
 func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	refuse := func(err error) (*http.Response, error) {
@@ -286,7 +335,11 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// chain's first request went to: a hop back to the registry from a CDN
 	// keeps working. A realm the registry's challenge names directly (not a
 	// redirect) is the registry's choice, and out of this check's scope.
-	if first := firstRequest(req); first != req && req.Header.Get("Authorization") != "" &&
+	// A token an anonymous exchange issued (see anonymousTokens) carries no
+	// credential: go-containerregistry gets one for a registry a read was
+	// redirected to, from that registry's own challenge, and the redirected
+	// request is resent with it.
+	if first := firstRequest(req); first != req && req.Header.Get("Authorization") != "" && !g.issued.carries(req) &&
 		(!sameOrigin(first.URL, req.URL) || !sameAuthority(sentAuthority(first), sentAuthority(req))) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would send the registry's Authorization header to another authority", guardOrigin(first.URL), guardOrigin(req.URL)))
 	}
@@ -370,7 +423,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// quotes its body, and a followed one's body is discarded anyway.
 	// replaceBody keeps the status and headers, Location included.
 	if isTokenRequest(req) {
-		return tokenResponse(req, resp)
+		return tokenResponse(req, resp, g.issued)
 	}
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
@@ -415,15 +468,39 @@ func firstRequest(req *http.Request) *http.Request {
 // fails once it passes that many bytes, so one streamed without a
 // Content-Length is cut off too.
 func limitManifest(req *http.Request, resp *http.Response) (*http.Response, error) {
-	if resp.ContentLength > maxManifestBytes {
+	limit := manifestLimit(req.Context())
+	if resp.ContentLength > limit {
 		_ = resp.Body.Close()
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
-		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d a load reads", guardOrigin(req.URL), resp.ContentLength, maxManifestBytes)
+		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d a load reads: %w", guardOrigin(req.URL), resp.ContentLength, limit, errManifestTooLarge)
 	}
-	resp.Body = &cappedBody{rc: resp.Body, left: maxManifestBytes, limit: maxManifestBytes, origin: guardOrigin(req.URL)}
+	resp.Body = &cappedBody{rc: resp.Body, left: limit, limit: limit, origin: guardOrigin(req.URL)}
 	return resp, nil
+}
+
+// errManifestTooLarge is wrapped by the error of a manifest read refused
+// for its size, so indexWalk can tell its own budget ran out.
+var errManifestTooLarge = errors.New("manifest over the read limit")
+
+// manifestLimitKey keys the context value withManifestLimit sets.
+type manifestLimitKey struct{}
+
+// withManifestLimit returns ctx with the manifest reads sent under it
+// capped at n bytes, when n is under maxManifestBytes: indexWalk caps each
+// child it reads at what is left of its byte budget.
+func withManifestLimit(ctx context.Context, n int64) context.Context {
+	return context.WithValue(ctx, manifestLimitKey{}, n)
+}
+
+// manifestLimit returns the cap on a manifest read sent under ctx:
+// maxManifestBytes, or less if withManifestLimit set less.
+func manifestLimit(ctx context.Context) int64 {
+	if n, ok := ctx.Value(manifestLimitKey{}).(int64); ok && n < maxManifestBytes {
+		return n
+	}
+	return maxManifestBytes
 }
 
 // cappedBody reads rc until more than left bytes have come, then fails.
@@ -436,7 +513,7 @@ type cappedBody struct {
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, b.limit)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads: %w", b.origin, b.limit, errManifestTooLarge)
 	}
 	if int64(len(p)) > b.left+1 {
 		p = p[:b.left+1]
@@ -444,7 +521,7 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	b.left -= int64(n)
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, b.limit)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads: %w", b.origin, b.limit, errManifestTooLarge)
 	}
 	return n, err
 }
@@ -498,7 +575,10 @@ const maxTokenResponseBytes = 1 << 20
 // service's body can echo the refresh token the OAuth form sent or carry a
 // refresh token of its own, which redactURLQueries can't see in a JSON field.
 // The status stays, so it still reaches the error.
-func tokenResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+//
+// A token issued to an exchange sent with no credential (see
+// anonymousExchange) is added to issued.
+func tokenResponse(req *http.Request, resp *http.Response, issued *anonymousTokens) (*http.Response, error) {
 	// A redirect net/http follows, its Location already checked: the body
 	// is discarded unread, so it is replaced unread, whatever its size.
 	if isFollowedRedirect(resp.StatusCode) && resp.Header.Get("Location") != "" {
@@ -518,25 +598,52 @@ func tokenResponse(req *http.Request, resp *http.Response) (*http.Response, erro
 		replaceBody(resp, body, contentType)
 		return resp, nil
 	}
-	if !hasToken(raw) {
+	tok, ok := bearerToken(raw)
+	if !ok {
 		// An empty object, so go-containerregistry's error says no token
 		// came back and quotes nothing the service sent.
 		replaceBody(resp, "{}", "application/json")
 		return resp, nil
 	}
+	if anonymousExchange(req) {
+		issued.add(tok)
+	}
 	replaceBody(resp, string(raw), resp.Header.Get("Content-Type"))
 	return resp, nil
 }
 
-// hasToken reports whether raw, a token response's body, decodes as
-// go-containerregistry's transport.Token, every field it reads, and has a
-// token or access_token. A body that doesn't decode is replaced too: the
+// anonymousExchange reports whether req, a token request, and every request
+// of its redirect chain carried no credential: a GET with no Authorization
+// header and no body, as go-containerregistry's exchange with
+// authn.Anonymous sends.
+func anonymousExchange(req *http.Request) bool {
+	for r := req; r != nil; {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || (r.Body != nil && r.Body != http.NoBody) {
+			return false
+		}
+		if r.Response == nil {
+			break
+		}
+		r = r.Response.Request
+	}
+	return true
+}
+
+// bearerToken returns the token go-containerregistry takes from raw, a token
+// response's body (access_token, or else token), and whether raw decodes
+// as its transport.Token, every field it reads, with one. A body that doesn't decode is replaced too: the
 // decoding error go-containerregistry returns quotes a number that doesn't
 // fit its field (an expires_in past an int, say), and a token service can
 // put a credential there.
-func hasToken(raw []byte) bool {
+func bearerToken(raw []byte) (string, bool) {
 	var tok transport.Token
-	return json.Unmarshal(raw, &tok) == nil && (tok.Token != "" || tok.AccessToken != "")
+	if json.Unmarshal(raw, &tok) != nil {
+		return "", false
+	}
+	if tok.AccessToken != "" {
+		return tok.AccessToken, true
+	}
+	return tok.Token, tok.Token != ""
 }
 
 // withheldTokenBody replaces the body of a token exchange's failure.
@@ -837,7 +944,7 @@ func (reg Registry) options(ctx context.Context) []remote.Option {
 	}
 	opts := []remote.Option{
 		remote.WithAuthFromKeychain(kc),
-		remote.WithTransport(registryGuard{inner: registryTransport}),
+		remote.WithTransport(registryGuard{inner: registryTransport, issued: &anonymousTokens{}}),
 		remote.WithContext(ctx),
 	}
 	if reg.UserAgent != "" {
@@ -854,7 +961,13 @@ func (reg Registry) options(ctx context.Context) []remote.Option {
 // image for another platform, or an artifact that is not an image (see
 // isRunnable), fails here, before anything is sent.
 func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform, reg Registry) (ggcrv1.Image, error) {
-	desc, err := remote.Get(ref, reg.options(ctx)...)
+	// One puller reads the image and any index children, so the registry
+	// is pinged and its token exchanged once per repository, not per read.
+	puller, err := remote.NewPuller(reg.options(ctx)...)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
+	}
+	desc, err := puller.Get(ctx, ref)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}
@@ -888,7 +1001,11 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}
-	img, err := imageFromIndex(idx, platform, &indexWalk{})
+	walk := &indexWalk{ctx: ctx, repo: ref.Context(), puller: puller}
+	if err := walk.count(desc.Manifest); err != nil {
+		return nil, fmt.Errorf("selecting %s for the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
+	}
+	img, err := imageFromIndex(idx, platform, walk)
 	if err != nil {
 		return nil, fmt.Errorf("selecting %s for the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
 	}
@@ -958,11 +1075,9 @@ var errNotRunnable = errors.New("not a runnable image")
 // type that is not an image or an index, and any image manifest whose
 // config is not an image config (see isRunnable), without parsing that
 // config. A child the index lists with no platform is chosen only by its
-// config. walk bounds the selection as a whole (see indexWalk).
+// config. walk reads each child, and bounds the selection as a whole (see
+// indexWalk); idx's own manifest is already counted.
 func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform, walk *indexWalk) (ggcrv1.Image, error) {
-	if err := walk.read(idx); err != nil {
-		return nil, err
-	}
 	m, err := idx.IndexManifest()
 	if err != nil {
 		return nil, err
@@ -971,11 +1086,12 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform, walk *inde
 	for _, desc := range selectManifest(m.Manifests, platform) {
 		switch {
 		case desc.MediaType.IsImage():
-			img, err := idx.Image(desc.Digest)
+			child, err := walk.fetch(desc)
 			if err != nil {
 				return nil, err
 			}
-			if err := walk.read(img); err != nil {
+			img, err := child.Image()
+			if err != nil {
 				return nil, err
 			}
 			if err := isRunnable(img); errors.Is(err, errNotRunnable) {
@@ -998,7 +1114,11 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform, walk *inde
 			if walk.depth+1 > maxIndexDepth {
 				return nil, fmt.Errorf("refusing %s: it nests indexes more than %d deep", desc.Digest, maxIndexDepth)
 			}
-			child, err := idx.ImageIndex(desc.Digest)
+			d, err := walk.fetch(desc)
+			if err != nil {
+				return nil, err
+			}
+			child, err := d.ImageIndex()
 			if err != nil {
 				return nil, err
 			}
@@ -1032,26 +1152,68 @@ var (
 	maxIndexBytes     int64 = 16 << 20
 )
 
-// indexWalk counts what imageFromIndex reads for one selection.
+// indexWalk reads the children imageFromIndex selects, from repo with
+// puller under ctx, and counts what it reads for one selection.
 type indexWalk struct {
+	ctx       context.Context
+	repo      name.Repository
+	puller    *remote.Puller
 	depth     int // indexes below the first
 	manifests int
 	bytes     int64
 }
 
-// read counts m's manifest, which go-containerregistry has already read
-// whole, and returns an error once the walk is past its limits.
-func (w *indexWalk) read(m interface{ RawManifest() ([]byte, error) }) error {
-	raw, err := m.RawManifest()
-	if err != nil {
-		return err
-	}
+// errIndexLimit returns the error for a walk past its limits.
+func errIndexLimit() error {
+	return fmt.Errorf("refusing the index: selecting an image from it read more than %d manifests or %d bytes of them", maxIndexManifests, maxIndexBytes)
+}
+
+// count counts raw, a manifest the walk has read whole, and returns an
+// error once the walk is past its limits.
+func (w *indexWalk) count(raw []byte) error {
 	w.manifests++
 	w.bytes += int64(len(raw))
 	if w.manifests > maxIndexManifests || w.bytes > maxIndexBytes {
-		return fmt.Errorf("refusing the index: selecting an image from it read more than %d manifests or %d bytes of them", maxIndexManifests, maxIndexBytes)
+		return errIndexLimit()
 	}
 	return nil
+}
+
+// fetch reads the manifest want, an index's descriptor, by its digest, and
+// returns it with the media type it was served as (see
+// manifestMediaType). It refuses before the read once the walk has read
+// maxIndexManifests, and caps the read at the bytes left of maxIndexBytes.
+// It refuses a manifest served as an index for an image descriptor, or the
+// other way round: go-containerregistry's idx.Image and idx.ImageIndex
+// look a digest up again by its first descriptor, and Descriptor.Image
+// selects from an index it was served with its own recursion, past the
+// walk's limits. Reading the selected descriptor here, an index that lists
+// one digest under two types, or a registry that serves another, gets no
+// further than this read.
+func (w *indexWalk) fetch(want ggcrv1.Descriptor) (*remote.Descriptor, error) {
+	left := maxIndexBytes - w.bytes
+	if w.manifests >= maxIndexManifests || left <= 0 {
+		return nil, errIndexLimit()
+	}
+	d, err := w.puller.Get(withManifestLimit(w.ctx, left), w.repo.Digest(want.Digest.String()))
+	if err != nil {
+		if errors.Is(err, errManifestTooLarge) && left < maxManifestBytes {
+			return nil, errIndexLimit()
+		}
+		return nil, err
+	}
+	if err := w.count(d.Manifest); err != nil {
+		return nil, err
+	}
+	mt, err := manifestMediaType(d.MediaType, d.Manifest)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", want.Digest, err)
+	}
+	if mt.IsIndex() != want.MediaType.IsIndex() {
+		return nil, fmt.Errorf("refusing %s: the index lists it as %s, and the registry served it as %s", want.Digest, want.MediaType, mt)
+	}
+	d.MediaType = mt
+	return d, nil
 }
 
 // selectManifest returns the descriptors of an index that may run on
