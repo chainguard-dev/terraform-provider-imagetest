@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 // Config configures the ssh driver.
@@ -46,18 +46,17 @@ type Config struct {
 	PullECRWithHostCredentials bool
 
 	// LoadImagesOverSSH reads each image from its registry with
-	// RemoteOptions and loads it into the host's daemon over the Docker
+	// Registry and loads it into the host's daemon over the Docker
 	// tunnel, so no registry credential reaches the host. An image the
 	// daemon already has is not sent again. A by-digest image is loaded
 	// under sshhost.LoadedName, the name the tests then get as its IMAGES
 	// ref. It can't be set with PullECRWithHostCredentials.
 	LoadImagesOverSSH bool
 
-	// RemoteOptions are the registry options LoadImagesOverSSH reads
+	// Registry is the keychain and user agent LoadImagesOverSSH reads
 	// images with. The provider passes its own, so the keychain that
-	// publishes the test sandbox reads it here too. Empty means
-	// authn.DefaultKeychain alone.
-	RemoteOptions []remote.Option
+	// publishes the test sandbox reads it here too.
+	Registry sshhost.Registry
 
 	// Commands run on the host on failure, see Diagnose.
 	OnFailure []string

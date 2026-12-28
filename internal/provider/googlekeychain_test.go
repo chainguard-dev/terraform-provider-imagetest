@@ -1,0 +1,78 @@
+package provider
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+)
+
+// fakeGcloud writes a gcloud stand-in that runs script, and returns its
+// path.
+func fakeGcloud(t *testing.T, script string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "gcloud")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestGcloudTokenSourceTimeout stalls gcloud, as a hung
+// `gcloud config config-helper` does, and checks that each run, the first
+// and a later one, ends at the source's timeout.
+func TestGcloudTokenSourceTimeout(t *testing.T) {
+	ts := gcloudTokenSource{ctx: t.Context(), bin: fakeGcloud(t, "exec sleep 60"), timeout: 200 * time.Millisecond}
+	for i := range 2 {
+		start := time.Now()
+		if _, err := ts.Token(); err == nil {
+			t.Fatalf("run %d: Token() = nil error, want the timeout", i)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("run %d: Token() took %v, past its 200ms timeout", i, took)
+		}
+	}
+}
+
+func TestGcloudTokenSourceToken(t *testing.T) {
+	ts := gcloudTokenSource{
+		ctx:     t.Context(),
+		bin:     fakeGcloud(t, `echo '{"credential":{"access_token":"tok","token_expiry":"2030-01-02T03:04:05Z"}}'`),
+		timeout: time.Minute,
+	}
+	tok, err := ts.Token()
+	if err != nil {
+		t.Fatalf("Token() = %v", err)
+	}
+	if tok.AccessToken != "tok" || !tok.Expiry.Equal(time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)) {
+		t.Errorf("Token() = %+v, want tok expiring 2030-01-02T03:04:05Z", tok)
+	}
+}
+
+// TestGoogleKeychainNotGoogle checks that the keychain answers only for
+// Google's registries, so providerKeychain falls back to Docker's config
+// for every other one.
+func TestGoogleKeychainNotGoogle(t *testing.T) {
+	g := &googleKeychain{gcloudBin: fakeGcloud(t, "exit 1")}
+	for host, google := range map[string]bool{
+		"gcr.io": true, "us.gcr.io": true, "us-docker.pkg.dev": true, "registry.google.com": true,
+		"cgr.dev": false, "index.docker.io": false, "pkg.dev.example.com": false,
+	} {
+		if got := isGoogleRegistry(host); got != google {
+			t.Errorf("isGoogleRegistry(%q) = %v, want %v", host, got, google)
+		}
+		if google {
+			continue
+		}
+		reg, err := name.NewRegistry(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth, err := g.Resolve(reg); err != nil || auth != authn.Anonymous {
+			t.Errorf("Resolve(%q) = %v, %v, want Anonymous", host, auth, err)
+		}
+	}
+}

@@ -733,7 +733,7 @@ func TestLoadImage(t *testing.T) {
 			d := &fakeDaemon{arch: "arm64", store: store}
 			cli := fakeDaemonClient(t, d)
 
-			if err := loadImage(t.Context(), cli, ref); err != nil {
+			if err := loadImage(t.Context(), cli, ref, Registry{}); err != nil {
 				t.Fatalf("loadImage() = %v", err)
 			}
 
@@ -752,7 +752,7 @@ func TestLoadImage(t *testing.T) {
 				t.Errorf("load sent %d bytes and %d entries, want the config, manifest and %d layers", d.loadBytes, len(d.loadedTar), len(layers))
 			}
 
-			if err := loadImage(t.Context(), cli, ref); err != nil {
+			if err := loadImage(t.Context(), cli, ref, Registry{}); err != nil {
 				t.Fatalf("second loadImage() = %v", err)
 			}
 			if d.loadRequests != 1 {
@@ -762,43 +762,34 @@ func TestLoadImage(t *testing.T) {
 	}
 }
 
-// TestLoadImageRegistryOptions loads from a registry that only the
-// keychain in Host.RemoteOptions can read, as the provider's Google
-// keychain alone can read a private Artifact Registry repository. Without
-// the options the read is anonymous and fails before any load request;
-// with them, pullImage loads the image.
-func TestLoadImageRegistryOptions(t *testing.T) {
+// TestLoadImageRegistryKeychain loads from a registry that only the
+// keychain in Host.Registry can read, as the provider's Google keychain
+// alone can read a private Artifact Registry repository. Without it the
+// read uses authn.DefaultKeychain, which has no credentials for the
+// registry, and fails before any load request; with it, pullImage loads
+// the image.
+func TestLoadImageRegistryKeychain(t *testing.T) {
 	repo, kc := basicAuthRepo(t, "imagetest", "sandbox-secret")
-	// Shaped like the provider's load options (newRegistryOptions there):
-	// its keychain and user agent, no shared puller. With spare capacity,
-	// which the loader must not append into, since every test resource
-	// shares the provider's slice.
-	ropts := make([]remote.Option, 2, 3)
-	ropts[0] = remote.WithAuthFromKeychain(kc)
-	ropts[1] = remote.WithUserAgent("terraform-provider-imagetest")
-	ref, images := pushIndex(t, repo, ropts, listed(linuxAMD64), listed(linuxARM64))
+	ref, images := pushIndex(t, repo, []remote.Option{remote.WithAuthFromKeychain(kc)}, listed(linuxAMD64), listed(linuxARM64))
 
 	d := &fakeDaemon{arch: "arm64"}
 	cli := fakeDaemonClient(t, d)
 
-	err := loadImage(t.Context(), cli, ref)
+	err := loadImage(t.Context(), cli, ref, Registry{})
 	if err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("loadImage() with no registry options = %v, want the registry's 401", err)
+		t.Fatalf("loadImage() with no keychain = %v, want the registry's 401", err)
 	}
 	if d.loadRequests != 0 {
 		t.Fatalf("load requests after a failed read = %d, want 0", d.loadRequests)
 	}
 
-	h := &Host{LoadImagesOverSSH: true, RemoteOptions: ropts}
+	h := &Host{LoadImagesOverSSH: true, Registry: Registry{Keychain: kc, UserAgent: "terraform-provider-imagetest"}}
 	if err := h.pullImage(t.Context(), cli, ref); err != nil {
-		t.Fatalf("pullImage() with the keychain in RemoteOptions = %v", err)
+		t.Fatalf("pullImage() with the keychain in Registry = %v", err)
 	}
 	img, ok := d.lookup(LoadedName(ref).String())
 	if want := wantID(t, classicStore, images[1]); !ok || img.ID != want {
 		t.Errorf("daemon has %s as %q, want the arm64 image's ID %s", LoadedName(ref), img.ID, want)
-	}
-	if ropts[:3][2] != nil {
-		t.Error("loading wrote into the spare capacity of the caller's registry options")
 	}
 }
 
@@ -860,7 +851,7 @@ func TestLoadImageAlreadyPresent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := &fakeDaemon{arch: "arm64", images: map[string]fakeImage{LoadedName(ref).String(): {ID: tc.id}}}
 			cli := fakeDaemonClient(t, d)
-			if err := loadImage(t.Context(), cli, ref); err != nil {
+			if err := loadImage(t.Context(), cli, ref, Registry{}); err != nil {
 				t.Fatalf("loadImage() = %v", err)
 			}
 			if d.loadRequests != tc.wantLoads {
@@ -915,7 +906,7 @@ func TestLoadImagePlatform(t *testing.T) {
 			d := &fakeDaemon{arch: tc.arch}
 			cli := fakeDaemonClient(t, d)
 
-			err := loadImage(t.Context(), cli, ref)
+			err := loadImage(t.Context(), cli, ref, Registry{})
 			if tc.want < 0 {
 				if err == nil {
 					t.Fatal("loadImage() = nil, want an error")
@@ -958,7 +949,7 @@ func TestLoadImageSingleManifest(t *testing.T) {
 			d := &fakeDaemon{arch: tc.arch}
 			cli := fakeDaemonClient(t, d)
 
-			err := loadImage(t.Context(), cli, ref)
+			err := loadImage(t.Context(), cli, ref, Registry{})
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("loadImage() = nil, want an error")
@@ -987,7 +978,7 @@ func TestLoadImageFailures(t *testing.T) {
 
 	t.Run("error in the stream", func(t *testing.T) {
 		d := &fakeDaemon{arch: "arm64", failLoad: "unexpected EOF"}
-		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref)
+		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref, Registry{})
 		if err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
 			t.Fatalf("loadImage() = %v, want an error with the stream's message", err)
 		}
@@ -995,7 +986,7 @@ func TestLoadImageFailures(t *testing.T) {
 
 	t.Run("load did not take", func(t *testing.T) {
 		d := &fakeDaemon{arch: "arm64", dropLoad: true}
-		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref)
+		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref, Registry{})
 		if err == nil || !strings.Contains(err.Error(), "the daemon has no image") {
 			t.Fatalf("loadImage() = %v, want an error that the image is not there", err)
 		}
@@ -1141,10 +1132,11 @@ func rawManifestRepo(t *testing.T) (name.Repository, func(types.MediaType, []byt
 	}
 }
 
-// pushRawImageSuffix pushes config and layers to repo, and serves an OCI
-// image manifest naming them, with suffix after its JSON, through serve
-// (see rawManifestRepo). It returns the manifest's descriptor.
-func pushRawImageSuffix(t *testing.T, repo name.Repository, serve func(types.MediaType, []byte) ocispec.Descriptor, suffix string, config rawBlob, layers ...rawBlob) ocispec.Descriptor {
+// pushRawImageEdited pushes config and layers to repo, and serves an OCI
+// image manifest naming them, as edit returns its JSON (unchanged when
+// edit is nil), through serve (see rawManifestRepo). It returns the
+// manifest's descriptor.
+func pushRawImageEdited(t *testing.T, repo name.Repository, serve func(types.MediaType, []byte) ocispec.Descriptor, edit func([]byte) []byte, config rawBlob, layers ...rawBlob) ocispec.Descriptor {
 	t.Helper()
 	m := ocispec.Manifest{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageManifest, Config: config.descriptor()}
 	for _, b := range append([]rawBlob{config}, layers...) {
@@ -1159,7 +1151,10 @@ func pushRawImageSuffix(t *testing.T, repo name.Repository, serve func(types.Med
 	if err != nil {
 		t.Fatal(err)
 	}
-	return serve(types.OCIManifestSchema1, append(b, suffix...))
+	if edit != nil {
+		b = edit(b)
+	}
+	return serve(types.OCIManifestSchema1, b)
 }
 
 // pushRawIndex pushes an OCI index of manifests, in order, to repo, and
@@ -1238,7 +1233,7 @@ func TestLoadImageDigestAlgorithms(t *testing.T) {
 				d := &fakeDaemon{arch: "amd64", store: store}
 				cli := fakeDaemonClient(t, d)
 
-				err := loadImage(t.Context(), cli, ref)
+				err := loadImage(t.Context(), cli, ref, Registry{})
 				if tc.wantErr == "" {
 					if err != nil {
 						t.Fatalf("loadImage() = %v", err)
@@ -1318,7 +1313,7 @@ func TestLoadImageArtifact(t *testing.T) {
 			d := &fakeDaemon{arch: "amd64"}
 			cli := fakeDaemonClient(t, d)
 
-			err := loadImage(t.Context(), cli, ref)
+			err := loadImage(t.Context(), cli, ref, Registry{})
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
@@ -1341,7 +1336,7 @@ func TestLoadImageArtifact(t *testing.T) {
 		repo := testRepo(t)
 		ref := pushRawIndex(t, repo, artifact(t, repo))
 		d := &fakeDaemon{arch: "amd64"}
-		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref)
+		err := loadImage(t.Context(), fakeDaemonClient(t, d), ref, Registry{})
 		if err == nil || !strings.Contains(err.Error(), "not a runnable image") {
 			t.Fatalf("loadImage() = %v, want no image, with the artifact skipped as not runnable", err)
 		}
@@ -1395,7 +1390,7 @@ func TestLoadImageConfigPreflight(t *testing.T) {
 				d := &fakeDaemon{arch: "amd64", store: store}
 				cli := fakeDaemonClient(t, d)
 
-				err = loadImage(t.Context(), cli, ref)
+				err = loadImage(t.Context(), cli, ref, Registry{})
 				if tc.wantErr == "" {
 					if err != nil {
 						t.Fatalf("loadImage() = %v", err)
@@ -1446,17 +1441,38 @@ func TestLoadImageRawPreflight(t *testing.T) {
 	nullRootFS := func(_ *testing.T, b []byte) []byte {
 		return append(bytes.TrimSuffix(bytes.TrimSpace(b), []byte("}")), `,"rootfs":null}`...)
 	}
+	// suffix appends s after the manifest's JSON.
+	suffix := func(s string) func([]byte) []byte {
+		return func(b []byte) []byte { return append(b, s...) }
+	}
+	// member adds the member m (`"name":value`) at the end of the manifest.
+	member := func(m string) func([]byte) []byte {
+		return func(b []byte) []byte {
+			return append(bytes.TrimSuffix(bytes.TrimSpace(b), []byte("}")), ","+m+"}"...)
+		}
+	}
 	for _, tc := range []struct {
-		name           string
-		layers         int
-		config         func(*testing.T, []byte) []byte
-		manifestSuffix string
-		wantErr        string
+		name     string
+		layers   int
+		config   func(*testing.T, []byte) []byte
+		manifest func([]byte) []byte
+		wantErr  string
 	}{
 		{name: "layerless config with no rootfs", layers: 0, config: dropRootFS, wantErr: "no rootfs"},
 		{name: "layerless config with a null rootfs", layers: 0, config: nullRootFS, wantErr: "no rootfs"},
 		{name: "layered config whose last rootfs is null", layers: 2, config: nullRootFS, wantErr: "no rootfs"},
-		{name: "second JSON value after the manifest", layers: 2, manifestSuffix: "\n{}", wantErr: "manifest is not a single JSON document"},
+		{name: "second JSON value after the manifest", layers: 2, manifest: suffix("\n{}"), wantErr: "manifest is not a single JSON document"},
+		// containerd refuses a manifest with any manifests member, even
+		// null or empty, as an index (validateMediaType in containerd
+		// core/images/image.go). Registries and go-containerregistry
+		// accept it. Go's JSON keys match whatever their case.
+		{name: "manifest with a null manifests member", layers: 2, manifest: member(`"manifests":null`), wantErr: "manifests member"},
+		{name: "manifest with an empty manifests member", layers: 2, manifest: member(`"manifests":[]`), wantErr: "manifests member"},
+		{name: "manifest with a Manifests member", layers: 2, manifest: member(`"Manifests":null`), wantErr: "manifests member"},
+		{name: "manifest with a schema 1 fsLayers member", layers: 2, manifest: member(`"fsLayers":null`), wantErr: "fsLayers member"},
+		// The member comes last, so it overrides the manifest's own.
+		{name: "manifest whose mediaType is an OCI index", layers: 2, manifest: member(`"mediaType":"application/vnd.oci.image.index.v1+json"`), wantErr: "an index type"},
+		{name: "manifest whose mediaType is a Docker manifest list", layers: 2, manifest: member(`"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json"`), wantErr: "an index type"},
 	} {
 		for _, store := range stores {
 			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
@@ -1476,12 +1492,12 @@ func TestLoadImageRawPreflight(t *testing.T) {
 					b = tc.config(t, b)
 				}
 				config := newRawBlob(t, "sha256", types.OCIConfigJSON, b)
-				desc := pushRawImageSuffix(t, repo, serve, tc.manifestSuffix, config, layers...)
+				desc := pushRawImageEdited(t, repo, serve, tc.manifest, config, layers...)
 				ref := repo.Digest(desc.Digest.String())
 				d := &fakeDaemon{arch: "amd64", store: store}
 				cli := fakeDaemonClient(t, d)
 
-				err = loadImage(t.Context(), cli, ref)
+				err = loadImage(t.Context(), cli, ref, Registry{})
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "can't be loaded over ssh") {
 					t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
 				}
@@ -1594,7 +1610,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			d := &fakeDaemon{arch: "amd64", store: classicStore}
 			cli := fakeDaemonClient(t, d)
 
-			err = loadImage(t.Context(), cli, ref, remote.WithAuthFromKeychain(kc))
+			err = loadImage(t.Context(), cli, ref, Registry{Keychain: kc})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
 			}
@@ -1766,7 +1782,7 @@ func TestLoadImageStalledRegistry(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- loadImage(ctx, cli, ref) }()
+			go func() { done <- loadImage(ctx, cli, ref, Registry{}) }()
 
 			select {
 			case <-stalled:
@@ -1966,7 +1982,7 @@ func TestLoadImageDocker(t *testing.T) {
 		return err
 	})
 
-	if err := loadImage(ctx, cli, ref); err != nil {
+	if err := loadImage(ctx, cli, ref, Registry{}); err != nil {
 		t.Fatalf("loadImage() = %v", err)
 	}
 	if n := uploads.Load(); n != 1 {
@@ -1975,7 +1991,7 @@ func TestLoadImageDocker(t *testing.T) {
 	// The second load is the warm-cache path a second run on the host
 	// takes: the daemon reports the image under its loaded name with the
 	// ID this store gives it, so no archive is sent.
-	if err := loadImage(ctx, cli, ref); err != nil {
+	if err := loadImage(ctx, cli, ref, Registry{}); err != nil {
 		t.Fatalf("second loadImage() = %v", err)
 	}
 	if n := uploads.Load(); n != 1 {

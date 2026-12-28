@@ -82,7 +82,7 @@ func (h *Host) containerImage(ref name.Reference) string {
 // the image's config or manifest digest, nothing is sent. Otherwise the
 // image goes over as a docker save archive (see writeArchive), streamed as
 // it is read, and the bytes sent and the time taken are logged.
-func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, ropts ...remote.Option) error {
+func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, reg Registry) error {
 	log := clog.FromContext(ctx)
 
 	platform, err := daemonPlatform(ctx, cli)
@@ -96,7 +96,7 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, ropt
 	// so a read blocked on a stalled registry can't outlive the tunnel.
 	readCtx, cancelReads := context.WithCancel(ctx)
 	defer cancelReads()
-	img, err := remoteImage(readCtx, ref, platform, ropts...)
+	img, err := remoteImage(readCtx, ref, platform, reg)
 	if err != nil {
 		return err
 	}
@@ -244,23 +244,47 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// remoteImage reads ref from its registry with ropts, the provider's
-// registry options (Host.RemoteOptions), or authn.DefaultKeychain alone
-// when there are none. The transport (registryGuard over
-// registryTransport) and ctx are added last, so they hold for every read
-// whatever ropts holds, except remote.Reuse: a puller in ropts reads with
-// its own transport, so the provider passes none. For an index it selects the image for platform (see
+// Registry is the keychain and user agent a load reads its image with
+// (Host.Registry). They are all a caller supplies: remoteImage builds the
+// rest of the read's options itself, so no caller can give a load a
+// transport or a puller (remote.Reuse, which would read with its own
+// transport) that skips registryGuard.
+type Registry struct {
+	// Keychain resolves the registry's credentials. Nil means
+	// authn.DefaultKeychain.
+	Keychain authn.Keychain
+	// UserAgent is sent with each registry request. Empty means
+	// go-containerregistry's own.
+	UserAgent string
+}
+
+// options returns the read options for reg: its keychain and user agent,
+// the transport (registryGuard over registryTransport) and ctx.
+func (reg Registry) options(ctx context.Context) []remote.Option {
+	kc := reg.Keychain
+	if kc == nil {
+		kc = authn.DefaultKeychain
+	}
+	opts := []remote.Option{
+		remote.WithAuthFromKeychain(kc),
+		remote.WithTransport(registryGuard{inner: registryTransport}),
+		remote.WithContext(ctx),
+	}
+	if reg.UserAgent != "" {
+		opts = append(opts, remote.WithUserAgent(reg.UserAgent))
+	}
+	return opts
+}
+
+// remoteImage reads ref from its registry with reg (see Registry.options).
+// For an index it selects the image for platform (see
 // imageFromIndex), not with remote.WithPlatform: that takes the first
 // child whose OS and architecture match, whatever its variant. A single
 // image is checked the same way, by its config (see configMatches), so an
 // image for another platform, or an artifact that is not an image (see
 // isRunnable), fails here, before anything is sent.
-func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform, ropts ...remote.Option) (ggcrv1.Image, error) {
-	opts := slices.Clip(ropts)
-	if len(opts) == 0 {
-		opts = []remote.Option{remote.WithAuthFromKeychain(authn.DefaultKeychain)}
-	}
-	desc, err := remote.Get(ref, append(opts, remote.WithTransport(registryGuard{inner: registryTransport}), remote.WithContext(ctx))...)
+func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platform, reg Registry) (ggcrv1.Image, error) {
+	desc, err := remote.Get(ref, reg.options(ctx)...)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}
@@ -392,20 +416,43 @@ func isRunnable(img ggcrv1.Image) error {
 }
 
 // checkManifest returns nil if img's manifest is one JSON document, with
-// nothing after it, and otherwise an error. The archive carries the
-// registry's manifest as it is, and the containerd store parses it whole
-// (json.Unmarshal, containerd core/images/image.go), but only once the
-// daemon has read the archive. go-containerregistry's Manifest decodes only
-// the first JSON value, so a manifest followed by another value passes
-// every other check here.
+// nothing after it, that has no member naming another manifest format,
+// and otherwise an error. The archive carries the registry's manifest as
+// it is, and the containerd store checks it as validateMediaType does
+// (containerd core/images/image.go), but only once the daemon has read the
+// archive:
+//   - It parses the manifest whole (json.Unmarshal). go-containerregistry's
+//     Manifest decodes only the first JSON value, so a manifest followed by
+//     another value passes every other check here.
+//   - It refuses an image manifest with a manifests member, an index's, or
+//     whose mediaType member names an index type, and any manifest with an
+//     fsLayers member, schema 1's, whatever their value, null or empty
+//     included. Registries accept these and go-containerregistry ignores
+//     them: the read goes by the registry's Content-Type. Like containerd,
+//     this decodes the members as json.RawMessage and string, so a key
+//     matches whatever its case, and a null value counts as present.
 func checkManifest(img ggcrv1.Image) error {
 	raw, err := img.RawManifest()
 	if err != nil {
 		return fmt.Errorf("reading the image manifest: %w", err)
 	}
-	var m ggcrv1.Manifest
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var doc struct {
+		MediaType string          `json:"mediaType,omitempty"`
+		Manifests json.RawMessage `json:"manifests,omitempty"`
+		FSLayers  json.RawMessage `json:"fsLayers,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("its manifest is not a single JSON document, which Docker's image load requires: %w", err)
+	}
+	if len(doc.FSLayers) != 0 {
+		return errors.New("its manifest has an fsLayers member, schema 1's, which the containerd image store refuses")
+	}
+	if len(doc.Manifests) != 0 {
+		return errors.New("its manifest has a manifests member, an index's, which the containerd image store refuses as an index")
+	}
+	switch mt := types.MediaType(doc.MediaType); mt {
+	case types.OCIImageIndex, types.DockerManifestList:
+		return fmt.Errorf("its manifest's mediaType member is %q, an index type, which the containerd image store refuses", mt)
 	}
 	return nil
 }

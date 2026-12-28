@@ -22,6 +22,7 @@ import (
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/retry"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/skip"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
@@ -62,7 +63,7 @@ type TestsResource struct {
 	repo             name.Repository   // The primary target_repository used for publishing test sandboxes
 	extraRepos       []name.Repository // Extra repositories to wire auth creds into drivers
 	ropts            []remote.Option
-	loadOpts         []remote.Option // ropts without the shared pusher and puller
+	keychain         authn.Keychain // ropts's keychain, see newRegistryOptions
 	entrypointLayers map[string][]v1.Layer
 	includeTests     map[string]string
 	excludeTests     map[string]string
@@ -323,7 +324,7 @@ func (t *TestsResource) Configure(ctx context.Context, req resource.ConfigureReq
 	t.repo = store.repo
 	t.extraRepos = store.extraRepos
 	t.ropts = store.ropts
-	t.loadOpts = store.loadOpts
+	t.keychain = store.keychain
 	t.entrypointLayers = store.entrypointLayers
 	t.includeTests = store.includeTests
 	t.excludeTests = store.excludeTests

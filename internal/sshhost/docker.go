@@ -139,7 +139,7 @@ func (h *Host) waitDocker(ctx context.Context, cli *client.Client) error {
 }
 
 // pullImage puts ref into the host's Docker daemon, retrying with backoff.
-// With LoadImagesOverSSH set, the image is read here with RemoteOptions
+// With LoadImagesOverSSH set, the image is read here with Registry
 // and loaded over the tunnel (see loadImage), so no registry
 // credential reaches the host. With PullECRWithHostCredentials set, an
 // image in a private ECR registry is pulled on the host with the host's
@@ -149,7 +149,7 @@ func (h *Host) pullImage(ctx context.Context, cli *client.Client, ref name.Refer
 	var pull func(context.Context) error
 	switch {
 	case h.LoadImagesOverSSH:
-		pull = func(ctx context.Context) error { return loadImage(ctx, cli, ref, h.RemoteOptions...) }
+		pull = func(ctx context.Context) error { return loadImage(ctx, cli, ref, h.Registry) }
 	case h.pullsOnHost(ref):
 		pull = func(ctx context.Context) error { return h.pullOnHost(ctx, ref) }
 	default:
@@ -279,7 +279,7 @@ func hostPullScript(ref name.Reference) ([]string, error) {
 // PrePullImages pulls images into the host's Docker daemon the same way Run
 // pulls the test image (see pullImage): with the caller's keychain, for ECR
 // images with the host's own credentials when PullECRWithHostCredentials is
-// set, or read with RemoteOptions and loaded over the tunnel when
+// set, or read with Registry and loaded over the tunnel when
 // LoadImagesOverSSH is set. References
 // are pulled as given (by digest when the caller resolved one) and never
 // with a platform override: the daemon's own platform is selected from a

@@ -25,6 +25,7 @@ import (
 	ekswitheksctl "github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/eks_with_eksctl"
 	k3sindocker "github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/k3s_in_docker"
 	sshdriver "github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers/ssh"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/sshhost"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -748,7 +749,7 @@ func (t TestsResource) sshDriverConfig(data *TestsResourceModel, cfg *SSHDriverR
 		// reads images with the keychain that publishes the test sandbox,
 		// Google's included, but not through the shared puller (see
 		// newRegistryOptions).
-		RemoteOptions: t.loadOpts,
+		Registry: sshhost.Registry{Keychain: t.keychain, UserAgent: userAgent},
 	}
 
 	var err error

@@ -8,17 +8,18 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/http"
 	"os"
 	"path"
-	"slices"
 	"strings"
+	"time"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/google"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"golang.org/x/oauth2"
 )
 
 // ProviderStore manages the global runtime state of the provider. The provider
@@ -36,14 +37,14 @@ type ProviderStore struct {
 	repo                 name.Repository
 	extraRepos           []name.Repository
 	ropts                []remote.Option
-	loadOpts             []remote.Option // ropts without the shared pusher and puller, see newRegistryOptions
+	keychain             authn.Keychain // ropts's keychain, which load_images_over_ssh reads with too, see newRegistryOptions
 	entrypointLayers     map[string][]v1.Layer
 	logsDirectory        string // Base directory for test logs
 }
 
 func NewProviderStore(repo name.Repository) (*ProviderStore, error) {
-	loadOpts := newRegistryOptions(providerKeychain(google.Keychain))
-	ropts := slices.Clone(loadOpts)
+	kc := providerKeychain(&googleKeychain{})
+	ropts := newRegistryOptions(kc)
 
 	pusher, err := remote.NewPusher(ropts...)
 	if err != nil {
@@ -67,7 +68,7 @@ func NewProviderStore(repo name.Repository) (*ProviderStore, error) {
 		includeTests:     make(map[string]string),
 		repo:             repo,
 		ropts:            ropts,
-		loadOpts:         loadOpts,
+		keychain:         kc,
 		entrypointLayers: el,
 	}, nil
 }
@@ -88,42 +89,101 @@ func (s *ProviderStore) Encode(components ...string) (string, error) {
 	return hashint.Text(36)[:5], nil
 }
 
+// userAgent is the user agent of every registry request the provider sends.
+const userAgent = "terraform-provider-imagetest"
+
 // newRegistryOptions are the provider's registry options before the shared
 // pusher and puller are added: its keychain and user agent. The ssh
-// driver's load_images_over_ssh reads with these. A load holds a pull slot
-// for each layer's whole transfer, at the SSH tunnel's speed, and the
-// shared puller has one small set of slots for the whole provider, so
-// loads through it would stall every other registry read. Without
-// remote.Reuse, each load's read gets slots of its own.
+// driver's load_images_over_ssh reads with the same keychain and user agent
+// (sshhost.Registry), but not through the shared puller: a load holds a
+// pull slot for each layer's whole transfer, at the SSH tunnel's speed, and
+// the shared puller has one small set of slots for the whole provider, so
+// loads through it would stall every other registry read.
 func newRegistryOptions(kc authn.Keychain) []remote.Option {
 	return []remote.Option{
 		remote.WithAuthFromKeychain(kc),
-		remote.WithUserAgent("terraform-provider-imagetest"),
+		remote.WithUserAgent(userAgent),
 	}
 }
 
+// googleTokenTimeout bounds each OAuth token request googleKC sends, the
+// first and every refresh (see providerKeychain).
+const googleTokenTimeout = time.Minute
+
 // providerKeychain tries googleKC first, then Docker's config. googleKC is
-// google.Keychain outside tests. It builds its credential source once per
+// a googleKeychain outside tests. It builds its credential source once per
 // process, with the context of the first read it serves, and refreshes
 // tokens with that context for the rest of the process. That context can be
 // one Terraform request's, or one ssh load's, which ends long before the
 // process does: the first token refresh after it ends would then fail every
 // Google registry read and push. So googleKC gets the context without its
-// cancellation or deadline.
+// cancellation or deadline (see detachedKeychain), which no token request
+// then has either, so each is bounded another way:
+//   - The context carries an HTTP client with googleTokenTimeout as
+//     oauth2.HTTPClient, which the OAuth token sources send with, so a
+//     stalled token endpoint fails the token request. googleKeychain
+//     gives each gcloud run a timeout of its own.
+//   - A caller waits for a resolve, and for a token (detachedAuth), only
+//     until its own context ends, whatever googleKC does meanwhile, so a
+//     stall can't outlast the apply or the ssh setup step waiting on it.
 func providerKeychain(googleKC authn.Keychain) authn.Keychain {
 	return authn.NewMultiKeychain(detachedKeychain{googleKC}, authn.DefaultKeychain)
 }
 
 // detachedKeychain resolves with kc under the caller's context minus its
-// cancellation and deadline (see providerKeychain).
+// cancellation and deadline, with a bounded token client, and returns
+// once the caller's context ends (see providerKeychain).
 type detachedKeychain struct{ kc authn.Keychain }
 
 func (d detachedKeychain) Resolve(r authn.Resource) (authn.Authenticator, error) {
-	return d.kc.Resolve(r)
+	return d.ResolveContext(context.Background(), r)
 }
 
 func (d detachedKeychain) ResolveContext(ctx context.Context, r authn.Resource) (authn.Authenticator, error) {
-	return authn.Resolve(context.WithoutCancel(ctx), d.kc, r)
+	dctx := context.WithoutCancel(ctx)
+	if _, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); !ok {
+		dctx = context.WithValue(dctx, oauth2.HTTPClient, &http.Client{Timeout: googleTokenTimeout})
+	}
+	auth, err := untilDone(ctx, func() (authn.Authenticator, error) { return authn.Resolve(dctx, d.kc, r) })
+	if err != nil || auth == authn.Anonymous {
+		// Anonymous as it is: go-containerregistry compares with it.
+		return auth, err
+	}
+	return detachedAuth{auth}, nil
+}
+
+// detachedAuth is an authenticator from googleKC. Its token refreshes run
+// under the context googleKC kept, so a caller waits for one only until
+// its own context ends (see providerKeychain).
+type detachedAuth struct{ auth authn.Authenticator }
+
+func (d detachedAuth) Authorization() (*authn.AuthConfig, error) {
+	return d.AuthorizationContext(context.Background())
+}
+
+func (d detachedAuth) AuthorizationContext(ctx context.Context) (*authn.AuthConfig, error) {
+	return untilDone(ctx, func() (*authn.AuthConfig, error) { return authn.Authorization(ctx, d.auth) })
+}
+
+// untilDone returns f's results, or ctx's error once ctx ends, whichever
+// comes first. f keeps running after that, and its results are dropped.
+func untilDone[T any](ctx context.Context, f func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		v, err := f()
+		done <- result{v, err}
+	}()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, context.Cause(ctx)
+	}
 }
 
 func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
