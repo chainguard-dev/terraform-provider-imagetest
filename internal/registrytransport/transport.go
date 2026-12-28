@@ -15,8 +15,9 @@ import (
 // (remote.DefaultTransport) that sends plain HTTP only to a loopback
 // address.
 //
-// go-containerregistry falls back to plain HTTP when HTTPS fails only for a
-// registry named localhost, a *.localhost name, 127.0.0.1, [::1], a private
+// go-containerregistry tries plain HTTP besides HTTPS, when HTTPS fails or
+// has not answered within a short delay, only for a registry named
+// localhost:<port> (a bare localhost gets HTTPS only), a *.localhost name, 127.0.0.1, [::1], a private
 // (RFC 1918) address, or one marked name.Insecure, and its basic and token
 // transports then send
 // the caller's credentials in the clear. Docker pulls over plain HTTP by
@@ -26,7 +27,7 @@ import (
 // plain HTTP request is dialed only to an address that is loopback once
 // resolved, checked as the connection is made, so of the registries
 // go-containerregistry tries plain HTTP for, those that resolve to loopback
-// (localhost, a *.localhost name, 127.0.0.1, [::1]) keep working, and any
+// (localhost:<port>, a *.localhost name, 127.0.0.1, [::1]) keep working, and any
 // other address is refused before a byte is sent. A registry that
 // go-containerregistry reads only over HTTPS, such as 127.0.0.2 or a *.local
 // name, gets no plain HTTP here either.

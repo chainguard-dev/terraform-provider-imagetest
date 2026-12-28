@@ -224,7 +224,7 @@ const maxRedirects = 10
 // redirect included, passes through here.
 //   - Plain HTTP to a host that is not loopback. go-containerregistry falls
 //     back to HTTP when HTTPS fails for a registry on a private (RFC 1918)
-//     address, a *.local or *.localhost name, or one marked name.Insecure,
+//     address, a localhost:<port> or *.localhost name, or one marked name.Insecure,
 //     and its basic and token transports then send the caller's credentials
 //     in the clear. Docker pulls over HTTP only from a loopback
 //     registry or one configured as insecure (moby

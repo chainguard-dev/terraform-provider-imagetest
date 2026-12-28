@@ -83,7 +83,7 @@ func (p *ImageTestProvider) Schema(ctx context.Context, req provider.SchemaReque
 		Attributes: map[string]schema.Attribute{
 			"repo": schema.StringAttribute{
 				Optional:    true,
-				Description: "The target repository the provider will use for pushing/pulling dynamically built images. The provider tries plain HTTP, after HTTPS fails, only for a registry named `localhost`, a `*.localhost` name, `127.0.0.1`, `[::1]` or a private (RFC 1918) address, and sends it only when that address is loopback once resolved, as Docker pulls by default; serve any other registry, a `*.local` name included, over HTTPS.",
+				Description: "The target repository the provider will use for pushing/pulling dynamically built images. The provider reads a registry over HTTPS first, and also tries plain HTTP, when HTTPS fails or has not answered within a short delay, only for a registry named `localhost:<port>` (a bare `localhost` gets HTTPS only), a `*.localhost` name, `127.0.0.1`, `[::1]` or a private (RFC 1918) address, and sends it only when that address is loopback once resolved, as Docker pulls by default; serve any other registry, a `*.local` name included, over HTTPS.",
 			},
 			"extra_repos": schema.ListAttribute{
 				Optional:    true,

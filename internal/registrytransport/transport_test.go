@@ -162,10 +162,13 @@ func TestLoopbackOnly(t *testing.T) {
 // as a blob store's can, through the transport, and checks that the last
 // hop receives no Referer, which would carry the signed URL's query.
 func TestNoReferer(t *testing.T) {
-	var referers []string
+	var requests, withReferer atomic.Int32
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		referers = append(referers, r.Header.Get("Referer"))
+		requests.Add(1)
+		if r.Header.Get("Referer") != "" {
+			withReferer.Add(1)
+		}
 		switch r.URL.Path {
 		case "/blob":
 			http.Redirect(w, r, srv.URL+"/signed?X-Amz-Signature=placeholder", http.StatusTemporaryRedirect)
@@ -179,12 +182,10 @@ func TestNoReferer(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if len(referers) != 3 {
-		t.Fatalf("server saw %d requests, want 3", len(referers))
+	if n := requests.Load(); n != 3 {
+		t.Fatalf("server saw %d requests, want 3", n)
 	}
-	for i, ref := range referers {
-		if ref != "" {
-			t.Errorf("request %d carried Referer %q, want none", i+1, ref)
-		}
+	if n := withReferer.Load(); n != 0 {
+		t.Errorf("%d requests carried a Referer, want none", n)
 	}
 }

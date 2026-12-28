@@ -147,12 +147,8 @@ func TestAccTestsResourceSSHLoadImages(t *testing.T) {
 	canary, canaryAuth := serveCanary(t)
 	// Docker's config, which a load falls back to without the provider's
 	// keychain, must hold no credential for the canary's registry.
-	// The authenticator is never printed: a configured helper could
-	// answer with a real credential.
-	if auth, err := dockerauth.Keychain.Resolve(canary.Context()); err != nil {
-		t.Fatalf("resolving %s from Docker's config: %v", canary.RegistryStr(), err)
-	} else if auth != authn.Anonymous {
-		t.Fatalf("Docker's config returned a credential for %s, want none", canary.RegistryStr())
+	if err := keychainHoldsNoCredential(dockerauth.Keychain, canary.Context()); err != nil {
+		t.Fatal(err)
 	}
 	egress := listenEgressCanary(t)
 
@@ -543,4 +539,45 @@ func removeOnCleanup(t *testing.T, what string, remove func(context.Context) err
 			t.Errorf("removing %s: %v", what, err)
 		}
 	})
+}
+
+// keychainHoldsNoCredential returns an error naming repo's registry if kc
+// resolves a credential for it. The error never carries the authenticator
+// or what it holds: a configured credential helper could answer with a
+// real credential.
+func keychainHoldsNoCredential(kc authn.Keychain, repo name.Repository) error {
+	auth, err := kc.Resolve(repo)
+	if err != nil {
+		return fmt.Errorf("resolving %s from Docker's config: %w", repo.RegistryStr(), err)
+	}
+	if auth != authn.Anonymous {
+		return fmt.Errorf("Docker's config returned a credential for %s, want none", repo.RegistryStr())
+	}
+	return nil
+}
+
+// TestKeychainHoldsNoCredential checks that the canary's Docker config
+// check names the registry a credential was found for, without the
+// credential, and passes for a keychain with none.
+func TestKeychainHoldsNoCredential(t *testing.T) {
+	repo, err := name.NewRepository("canary.example/imagetest/canary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, auth := range []authn.Authenticator{
+		&authn.Basic{Username: "placeholder-user", Password: "placeholder-secret"},
+		&authn.Bearer{Token: "placeholder-secret"},
+		authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-secret"}),
+	} {
+		err := keychainHoldsNoCredential(registryKeychain{registry: "canary.example", auth: auth}, repo)
+		if err == nil || !strings.Contains(err.Error(), "canary.example") {
+			t.Errorf("keychainHoldsNoCredential(%T) = %v, want an error naming the registry", auth, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "placeholder") {
+			t.Errorf("keychainHoldsNoCredential(%T) = %q, which carries the credential", auth, err)
+		}
+	}
+	if err := keychainHoldsNoCredential(authn.NewMultiKeychain(), repo); err != nil {
+		t.Errorf("keychainHoldsNoCredential(empty keychain) = %v, want nil", err)
+	}
 }
