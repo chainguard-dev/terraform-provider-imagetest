@@ -244,6 +244,12 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
+	// A hostless URL ("https:/token?sig=...", a Bearer realm whose gateway
+	// dropped the authority) reaches no registry; refused before net/http
+	// formats it.
+	if req.URL.Hostname() == "" {
+		return refuse(errors.New("refusing a registry request whose URL has no host"))
+	}
 	if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
 		return refuse(fmt.Errorf("refusing %s over plain HTTP: a load reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", guardOrigin(req.URL)))
 	}
@@ -565,8 +571,10 @@ func isFollowedRedirect(code int) bool {
 
 // urlQuery matches the query of a URL in an error message, up to the
 // quote, space or end that closes the URL: an http or https URL, its
-// scheme in any case, or a network-path reference ("//host/path?query").
-var urlQuery = regexp.MustCompile(`(?i)((?:https?:)?//[^\s"?]*)\?[^\s"]*`)
+// scheme in any case, with a host or without one ("https:/token?sig=..."),
+// a network-path reference ("//host/path?query") or a path-absolute one
+// ("/token?query").
+var urlQuery = regexp.MustCompile(`(?i)((?:https?:)?/[^\s"?]*)\?[^\s"]*`)
 
 // redactURLQueries returns err with the query of each URL in its message
 // replaced by "?REDACTED", and nil for nil. A registry can redirect a blob

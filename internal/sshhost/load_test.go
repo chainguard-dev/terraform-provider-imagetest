@@ -2093,13 +2093,22 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		}},
 		// A token error whose code isn't a registry error code is withheld
 		// whole: the code could be the echoed credential.
-		{name: "token error with an unknown code", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+		// The code is the echoed refresh token, upper case and shaped like
+		// a code, so only the list of registry codes withholds it.
+		{name: "token error with an unknown code", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "PLACEHOLDER_REFRESH_TOKEN"}), registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
+				_ = r.ParseForm()
 				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"errors":[{"code":"placeholder-refresh-token"},{"code":"DENIED"}]}`)
+				_, _ = fmt.Fprintf(w, `{"errors":[{"code":%q},{"code":"DENIED"}]}`, r.PostForm.Get("refresh_token"))
 				return
 			}
 			bearer(w, "/token")
+		}},
+		// A Bearer realm with a scheme but no host: net/http's error for
+		// the token request quotes it, query and all.
+		{name: "hostless token realm", registry: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https:/token`+presigned+`",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
 		}},
 		// A token service's 200 with an error that repeats the realm's
 		// signed query in a path-only form.
@@ -2209,16 +2218,25 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			d := &fakeDaemon{arch: "amd64", store: classicStore}
 			cli := fakeDaemonClient(t, d)
 
+			// Through pullImage, whose retry warning logs the load's error;
+			// the first warning cancels the retries, so each case runs one
+			// attempt.
 			var logs bytes.Buffer
-			ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&logs, nil)))
-			err = loadImage(ctx, cli, ref, Registry{Keychain: kc})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = clog.WithLogger(ctx, clog.New(cancelOnWarn{Handler: slog.NewTextHandler(&logs, nil), cancel: cancel}))
+			h := &Host{LoadImagesOverSSH: true, Registry: Registry{Keychain: kc}}
+			err = h.pullImage(ctx, cli, ref)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+				t.Fatalf("pullImage() = %v, want an error with %q", err, tc.wantErr)
 			}
-			// pullImage's retry warning logs this error as it is.
+			if !strings.Contains(logs.String(), "failed to pull image, retrying") {
+				t.Errorf("pullImage logged no retry warning: %s", logs.String())
+			}
+			// Any case: an echoed credential can be upper case, an error code.
 			for what, s := range map[string]string{"error": err.Error(), "log": logs.String()} {
-				if strings.Contains(s, "placeholder") {
-					t.Errorf("the load's %s carries the presigned query credential: %s", what, s)
+				if strings.Contains(strings.ToLower(s), "placeholder") {
+					t.Errorf("the pull's %s carries the credential: %s", what, s)
 				}
 			}
 			if n := foreign.Load(); n != 0 {
@@ -3127,4 +3145,19 @@ func TestRegistryGuardFollowedTokenRedirectBody(t *testing.T) {
 	if string(got) != withheldTokenBody {
 		t.Errorf("body = %.40q, want the withheld message", got)
 	}
+}
+
+// cancelOnWarn is a slog handler that cancels a context at the first
+// warning it handles, after passing it on.
+type cancelOnWarn struct {
+	slog.Handler
+	cancel context.CancelFunc
+}
+
+func (h cancelOnWarn) Handle(ctx context.Context, r slog.Record) error {
+	err := h.Handler.Handle(ctx, r)
+	if r.Level >= slog.LevelWarn {
+		h.cancel()
+	}
+	return err
 }
