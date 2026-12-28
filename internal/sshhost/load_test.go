@@ -1836,64 +1836,77 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 }
 
 // TestLoadImageRedirectedBlobErrorBody checks that a layer read the
-// registry redirects to a presigned URL, which then fails with an error body
-// that repeats the request target, as an object store's does, leaves the
-// signature out of both the load's error and its warning.
+// registry redirects to a presigned URL, which then fails with a body that
+// repeats the request target, as an object store's error does, leaves the
+// signature out of both the load's error and its warning: whether it fails
+// with an error status or with a redirect net/http doesn't follow (a 301
+// without a Location).
 func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 	const signature = "placeholder-signature"
-	img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
-	layers, err := img.Layers()
-	if err != nil {
-		t.Fatal(err)
-	}
-	layer, err := layers[0].Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg := registry.New()
-	var storeHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/bucket/"):
-			storeHits.Add(1)
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = fmt.Fprintf(w, "<Error><Code>AccessDenied</Code><Resource>%s</Resource></Error>", r.URL.RequestURI())
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()):
-			http.Redirect(w, r, "/bucket/"+layer.Hex+"?X-Amz-Credential=placeholder&X-Amz-Signature="+signature, http.StatusTemporaryRedirect)
-		default:
-			reg.ServeHTTP(w, r)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := remote.Write(repo.Tag("latest"), img); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantStatus string
+	}{
+		{name: "error status", status: http.StatusForbidden, wantStatus: "403"},
+		{name: "redirect without Location", status: http.StatusMovedPermanently, wantStatus: "301"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
+			layers, err := img.Layers()
+			if err != nil {
+				t.Fatal(err)
+			}
+			layer, err := layers[0].Digest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := registry.New()
+			var storeHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasPrefix(r.URL.Path, "/bucket/"):
+					storeHits.Add(1)
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprintf(w, "<Error><Code>AccessDenied</Code><Resource>%s</Resource></Error>", r.URL.RequestURI())
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()):
+					http.Redirect(w, r, "/bucket/"+layer.Hex+"?X-Amz-Credential=placeholder&X-Amz-Signature="+signature, http.StatusTemporaryRedirect)
+				default:
+					reg.ServeHTTP(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remote.Write(repo.Tag("latest"), img); err != nil {
+				t.Fatal(err)
+			}
 
-	var logs bytes.Buffer
-	ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&logs, nil)))
-	d := &fakeDaemon{arch: "amd64", store: classicStore}
-	err = loadImage(ctx, fakeDaemonClient(t, d), repo.Tag("latest"), Registry{})
-	if err == nil {
-		t.Fatal("loadImage() = nil, want the layer read's error")
-	}
-	if storeHits.Load() == 0 {
-		t.Fatal("the redirect target was never read")
-	}
-	if !strings.Contains(err.Error(), "403") {
-		t.Errorf("loadImage() = %v, want the 403 status in the error", err)
-	}
-	for what, s := range map[string]string{"error": err.Error(), "log": logs.String()} {
-		if strings.Contains(s, signature) || strings.Contains(s, "placeholder") {
-			t.Errorf("the load's %s repeats the presigned query: %s", what, s)
-		}
-	}
-	if !strings.Contains(logs.String(), "image load failed") {
-		t.Errorf("logs = %q, want the load's warning", logs.String())
+			var logs bytes.Buffer
+			ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&logs, nil)))
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+			err = loadImage(ctx, fakeDaemonClient(t, d), repo.Tag("latest"), Registry{})
+			if err == nil {
+				t.Fatal("loadImage() = nil, want the layer read's error")
+			}
+			if storeHits.Load() == 0 {
+				t.Fatal("the redirect target was never read")
+			}
+			if !strings.Contains(err.Error(), tc.wantStatus) {
+				t.Errorf("loadImage() = %v, want the %s status in the error", err, tc.wantStatus)
+			}
+			for what, s := range map[string]string{"error": err.Error(), "log": logs.String()} {
+				if strings.Contains(s, signature) || strings.Contains(s, "placeholder") {
+					t.Errorf("the load's %s repeats the presigned query: %s", what, s)
+				}
+			}
+			if !strings.Contains(logs.String(), "image load failed") {
+				t.Errorf("logs = %q, want the load's warning", logs.String())
+			}
+		})
 	}
 }
 

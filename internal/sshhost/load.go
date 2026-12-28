@@ -261,17 +261,19 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		}
 	}
-	// A failed request that a redirect sent to a URL with a query, a
-	// presigned blob URL's say, has its response body withheld.
+	// A request that a redirect sent to a URL with a query, a presigned
+	// blob URL's say, has its response body withheld unless it succeeded
+	// (2xx): a redirect net/http doesn't follow (a 3xx without a Location,
+	// say) reaches go-containerregistry as a failure too.
 	// go-containerregistry puts an error response's body in its error
 	// (transport.CheckError), and an object store's error body can repeat
 	// the request target, signature and all, in a form (a path-absolute
 	// "/bucket/key?X-Amz-Signature=...", or inside XML) that
-	// redactURLQueries doesn't recognize. The status still reaches the
-	// error. A request the registry or its token realm is sent directly
+	// redactURLQueries doesn't recognize. The status and headers stay, so
+	// the status still reaches the error. A request the registry or its token realm is sent directly
 	// keeps its body, the registry's own diagnostics: go-containerregistry
 	// puts no credential in such a request's query.
-	if resp.StatusCode >= http.StatusBadRequest && req.Response != nil && req.URL.RawQuery != "" {
+	if (resp.StatusCode < 200 || resp.StatusCode > 299) && req.Response != nil && req.URL.RawQuery != "" {
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(strings.NewReader(withheldBody))
 		resp.ContentLength = int64(len(withheldBody))
