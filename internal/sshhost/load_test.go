@@ -2214,12 +2214,21 @@ func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 		name       string
 		status     int
 		wantStatus string
+		// location, when set, is the layer redirect's raw Location in place of the store's URL.
+		location string
 	}{
 		{name: "error status", status: http.StatusForbidden, wantStatus: "403"},
 		{name: "redirect without Location", status: http.StatusMovedPermanently, wantStatus: "301"},
 		{name: "temporary redirect without Location", status: http.StatusTemporaryRedirect, wantStatus: "307"},
 		// A 2xx other than 200: go-containerregistry's blob read accepts only 200 and puts the body in its error.
 		{name: "accepted", status: http.StatusAccepted, wantStatus: "202"},
+		// A layer redirect whose Location net/http can't parse, with a presigned query: the manifest
+		// and config load, and the blob read's error and the warning omit the query.
+		{
+			name:       "malformed layer redirect",
+			wantStatus: "Location header is not a valid URL",
+			location:   "//blobs.example.invalid/a%zz?X-Amz-Credential=placeholder&X-Amz-Signature=" + signature,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
@@ -2240,6 +2249,9 @@ func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 					w.Header().Set("Content-Type", "application/xml")
 					w.WriteHeader(tc.status)
 					_, _ = fmt.Fprintf(w, "<Error><Code>AccessDenied</Code><Resource>%s</Resource></Error>", r.URL.RequestURI())
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()) && tc.location != "":
+					w.Header().Set("Location", tc.location)
+					w.WriteHeader(http.StatusTemporaryRedirect)
 				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()):
 					http.Redirect(w, r, "/bucket/"+layer.Hex+"?X-Amz-Credential=placeholder&X-Amz-Signature="+signature, http.StatusTemporaryRedirect)
 				default:
@@ -2262,7 +2274,7 @@ func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 			if err == nil {
 				t.Fatal("loadImage() = nil, want the layer read's error")
 			}
-			if storeHits.Load() == 0 {
+			if tc.location == "" && storeHits.Load() == 0 {
 				t.Fatal("the redirect target was never read")
 			}
 			if !strings.Contains(err.Error(), tc.wantStatus) {
