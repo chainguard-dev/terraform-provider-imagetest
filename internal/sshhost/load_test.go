@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -92,6 +93,10 @@ type fakeDaemon struct {
 	loadBytes int64
 	loadedTar map[string]bool // tar entry names of the last load
 
+	// pullAuth holds the X-Registry-Auth header of each pull
+	// (/images/create) the daemon received, which it answers with success.
+	pullAuth []string
+
 	// failLoad answers a load with an error in the stream.
 	failLoad string
 	// dropLoad answers a load with success but records nothing.
@@ -116,6 +121,11 @@ func (d *fakeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case path == "/version":
 		_ = json.NewEncoder(w).Encode(map[string]string{"Os": "linux", "Arch": d.arch, "ApiVersion": "1.51"})
+	case path == "/images/create" && r.Method == http.MethodPost:
+		d.mu.Lock()
+		d.pullAuth = append(d.pullAuth, r.Header.Get("X-Registry-Auth"))
+		d.mu.Unlock()
+		_, _ = io.WriteString(w, `{"status":"Downloaded"}`+"\n")
 	case strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json"):
 		ref, err := url.PathUnescape(strings.TrimSuffix(strings.TrimPrefix(path, "/images/"), "/json"))
 		if err != nil {
@@ -587,11 +597,12 @@ func pushIndex(t *testing.T, repo name.Repository, ropts []remote.Option, entrie
 
 // basicAuthRepo is a repository on an in-process registry that answers
 // only requests with user and password, and a keychain that holds them for
-// that registry alone. Docker's config is pointed at an empty directory, so
-// authn.DefaultKeychain has nothing for it.
+// that registry alone. Docker's config is an empty object, and HOME and
+// Podman's auth files point away from the runner's (dockerauthtest.Config),
+// so dockerauth.Keychain, a load's default, has nothing for it.
 func basicAuthRepo(t *testing.T, user, password string) (name.Repository, authn.Keychain) {
 	t.Helper()
-	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	dockerauthtest.Config(t, map[string]any{})
 	reg := registry.New()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u, p, ok := r.BasicAuth(); !ok || u != user || p != password {
@@ -859,6 +870,38 @@ func TestPullImageStalledCredentialHelper(t *testing.T) {
 	}
 	if p, running := dockerauthtest.StillRunning(t, pid); running {
 		t.Errorf("the credential helper (pid %d) still runs after the pull returned", p)
+	}
+}
+
+// TestPullImageDaemonPullAuth pulls through the Docker API, the default
+// when images are not loaded over SSH, with credentials in Docker's
+// config for the registry, and checks that the daemon's pull carries them
+// in its X-Registry-Auth header.
+func TestPullImageDaemonPullAuth(t *testing.T) {
+	const reg = "registry.example"
+	dockerauthtest.Config(t, map[string]any{"auths": map[string]any{
+		reg: map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte("imagetest:pull-secret"))},
+	}})
+	ref, err := name.ParseReference(reg + "/imagetest/image:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &fakeDaemon{arch: "amd64"}
+	if err := (&Host{}).pullImage(t.Context(), fakeDaemonClient(t, d), ref); err != nil {
+		t.Fatalf("pullImage() = %v", err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.pullAuth) != 1 {
+		t.Fatalf("daemon pulls = %d, want 1", len(d.pullAuth))
+	}
+	b, err := base64.URLEncoding.DecodeString(d.pullAuth[0])
+	if err != nil {
+		t.Fatalf("X-Registry-Auth %q doesn't decode: %v", d.pullAuth[0], err)
+	}
+	var got authn.AuthConfig
+	if err := json.Unmarshal(b, &got); err != nil || got.Username != "imagetest" || got.Password != "pull-secret" {
+		t.Errorf("X-Registry-Auth = %s (%v), want imagetest's credentials", b, err)
 	}
 }
 
@@ -2008,10 +2051,13 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		// wideRealm: the registry's server also answers the Host header
 		// net/http sends for t\uff4fken.example (its raw Punycode).
 		wideRealm bool
+		// secret, when set, is something else the token service sent
+		// that neither the error nor the log may repeat.
+		secret string
 	}{
 		{name: "registry only on plain HTTP", wantErr: "plain HTTP"},
 		// go-containerregistry refuses this realm itself, before any request.
-		{name: "token realm on plain HTTP", registry: func(w http.ResponseWriter, _ *http.Request) {
+		{name: "token realm on plain HTTP", wantErr: `realm scheme "http" not allowed`, registry: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="http://`+host+`/token",service="imagetest"`)
 			w.WriteHeader(http.StatusUnauthorized)
 		}},
@@ -2081,7 +2127,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		}},
 		// A redirect status without a Location, which net/http returns as
 		// it is, its body echoing the refresh token.
-		{name: "token 307 without a Location echoing the refresh token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), tokenPost: true, registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token 307 without a Location echoing the refresh token", wantErr: "unexpected status code 307", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), tokenPost: true, registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_ = r.ParseForm()
 				w.WriteHeader(http.StatusTemporaryRedirect)
@@ -2113,7 +2159,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		// whole: the code could be the echoed credential.
 		// The code is the echoed refresh token, upper case and shaped like
 		// a code, so only the list of registry codes withholds it.
-		{name: "token error with an unknown code", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "PLACEHOLDER_REFRESH_TOKEN"}), tokenPost: true, registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token error with an unknown code", wantErr: "unexpected status code 400", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "PLACEHOLDER_REFRESH_TOKEN"}), tokenPost: true, registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_ = r.ParseForm()
 				w.WriteHeader(http.StatusBadRequest)
@@ -2173,7 +2219,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		// a network-path Location whose query holds a space: net/http quotes
 		// the raw Location, and go-containerregistry's refusal quotes the
 		// https URL it resolved, which differs; neither may keep the query.
-		{name: "token redirect to a private address with a spaced query", registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token redirect to a private address with a spaced query", wantErr: "refusing token-server redirect", registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				w.Header().Set("Location", "//192.168.1.2/token?hint=two words&X-Amz-Signature=placeholder")
 				w.WriteHeader(http.StatusTemporaryRedirect)
@@ -2181,7 +2227,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
-		{name: "token redirect to loopback with a spaced query", registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token redirect to loopback with a spaced query", wantErr: "refusing token-server redirect", registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				w.Header().Set("Location", "//127.0.0.1/token?note=hello world&X-Amz-Signature=placeholder")
 				w.WriteHeader(http.StatusTemporaryRedirect)
@@ -2224,7 +2270,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		}},
 		// A token service's 200 with an error that repeats the realm's
 		// signed query in a path-only form.
-		{name: "token 200 error repeating the realm query", registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token 200 error repeating the realm query", wantErr: "no token in bearer response", registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_, _ = fmt.Fprintf(w, `{"error":"denied %s"}`, r.URL.RequestURI())
 				return
@@ -2233,14 +2279,24 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		}},
 		// A token service's 200 without a token, but with a refresh token,
 		// which go-containerregistry would quote whole in its error.
-		{name: "OAuth token response without a token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "OAuth token response without a token", wantErr: "no token in bearer response", tokenPost: true, auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_, _ = io.WriteString(w, `{"refresh_token":"placeholder-new-refresh-token"}`)
 				return
 			}
 			bearer(w, "/token")
 		}},
-		{name: "token GET response without a token", registry: func(w http.ResponseWriter, r *http.Request) {
+		// A 200 with a token whose expires_in is a number past an int:
+		// go-containerregistry's decoding error would quote the number,
+		// which a token service can make a credential.
+		{name: "token response with an expires_in past an int", wantErr: "no token in bearer response", secret: "98765432109876543210987", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				_, _ = io.WriteString(w, `{"token":"placeholder-token","expires_in":98765432109876543210987}`)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		{name: "token GET response without a token", wantErr: "no token in bearer response", registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_, _ = io.WriteString(w, `{"refresh_token":"placeholder-new-refresh-token"}`)
 				return
@@ -2352,6 +2408,9 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			for what, s := range map[string]string{"error": err.Error(), "log": logs.String()} {
 				if strings.Contains(strings.ToLower(s), "placeholder") {
 					t.Errorf("the pull's %s carries the credential: %s", what, s)
+				}
+				if tc.secret != "" && strings.Contains(s, tc.secret) {
+					t.Errorf("the pull's %s carries %q, which the token service sent: %s", what, tc.secret, s)
 				}
 			}
 			if n := foreign.Load(); n != 0 {
@@ -3275,11 +3334,13 @@ func TestSameOrigin(t *testing.T) {
 // followed redirect keeps its status and Location, and has its body
 // replaced unread: one over the token response cap still redirects.
 func TestRegistryGuardFollowedTokenRedirectBody(t *testing.T) {
-	big := strings.Repeat("x", maxTokenResponseBytes+10)
+	// A body that records whether the guard read or closed it: a guard
+	// that drained it would stall on a slow token server's.
+	body := &recordingBody{}
 	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		h := http.Header{}
 		h.Set("Location", "/token/")
-		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: h, Body: io.NopCloser(strings.NewReader(big)), Request: r}, nil
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: h, Body: body, Request: r}, nil
 	})}
 	req := httptest.NewRequest(http.MethodPost, "https://registry.example.com/token", strings.NewReader("grant_type=refresh_token&refresh_token=placeholder"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -3297,6 +3358,26 @@ func TestRegistryGuardFollowedTokenRedirectBody(t *testing.T) {
 	if string(got) != withheldTokenBody {
 		t.Errorf("body = %.40q, want the withheld message", got)
 	}
+	if body.reads.Load() != 0 || !body.closed.Load() {
+		t.Errorf("redirect body reads, closed = %d, %t; want it closed unread", body.reads.Load(), body.closed.Load())
+	}
+}
+
+// recordingBody is a response body that counts its reads, any one of
+// which a stalled token server's body would block, and records its close.
+type recordingBody struct {
+	reads  atomic.Int32
+	closed atomic.Bool
+}
+
+func (b *recordingBody) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	return 0, io.EOF
+}
+
+func (b *recordingBody) Close() error {
+	b.closed.Store(true)
+	return nil
 }
 
 // cancelOnWarn is a slog handler that cancels a context at the first
@@ -3312,4 +3393,133 @@ func (h cancelOnWarn) Handle(ctx context.Context, r slog.Record) error {
 		h.cancel()
 	}
 	return err
+}
+
+// TestLoadImageInlineConfigManifestSize serves an image whose manifest
+// embeds its config in the config descriptor's data member, past the
+// manifest limit, and checks that the load refuses the manifest before
+// go-containerregistry decodes it, and sends Docker nothing.
+func TestLoadImageInlineConfigManifestSize(t *testing.T) {
+	orig := maxManifestBytes
+	maxManifestBytes = 4 << 10
+	t.Cleanup(func() { maxManifestBytes = orig })
+	repo, serve := rawManifestRepo(t)
+	config, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+	inline := func(b []byte) []byte {
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		cfg, ok := m["config"].(map[string]any)
+		if !ok {
+			t.Fatalf("manifest config = %v, want an object", m["config"])
+		}
+		cfg["data"] = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 8<<10))
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	desc := pushRawImageEdited(t, repo, serve, inline, config, layers...)
+	d := &fakeDaemon{arch: "amd64", store: classicStore}
+	err := loadImage(t.Context(), fakeDaemonClient(t, d), repo.Digest(desc.Digest.String()), Registry{})
+	if err == nil || !strings.Contains(err.Error(), "refusing the manifest") || !strings.Contains(err.Error(), "over the 4096") {
+		t.Fatalf("loadImage() = %v, want the manifest refused at its 4096-byte limit", err)
+	}
+	if d.loadRequests != 0 {
+		t.Errorf("load requests = %d, want 0", d.loadRequests)
+	}
+}
+
+// TestRegistryGuardCapsStreamedManifest checks that a manifest read whose
+// response gives no Content-Length fails once its body passes the limit,
+// and that one within it reads whole.
+func TestRegistryGuardCapsStreamedManifest(t *testing.T) {
+	orig := maxManifestBytes
+	maxManifestBytes = 1 << 10
+	t.Cleanup(func() { maxManifestBytes = orig })
+	for _, tc := range []struct {
+		size    int
+		wantErr bool
+	}{{size: 1 << 10}, {size: 1<<10 + 1, wantErr: true}, {size: 64 << 10, wantErr: true}} {
+		inner := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK, ContentLength: -1, Header: http.Header{},
+				Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), tc.size))),
+			}, nil
+		})
+		req := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/imagetest/image/manifests/latest", nil)
+		resp, err := registryGuard{inner: inner}.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("size %d: RoundTrip() = %v", tc.size, err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		if tc.wantErr != (err != nil) {
+			t.Errorf("size %d: reading the body = %d bytes, %v; want an error: %t", tc.size, len(b), err, tc.wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "over the 1024 bytes") {
+			t.Errorf("size %d: reading the body = %v, want the limit named", tc.size, err)
+		}
+	}
+}
+
+// TestPullImageBearerRedirectAuthority has a registry answer an
+// authorized manifest read with a redirect to its own host under another
+// authority (https://registry.example:443), to which go-containerregistry
+// would send the registry's bearer token, and checks that pullImage
+// refuses the redirect before anything reaches that authority.
+func TestPullImageBearerRedirectAuthority(t *testing.T) {
+	const regHost = "registry.example"
+	var redirected atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host != regHost:
+			redirected.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/token":
+			_, _ = io.WriteString(w, `{"token":"placeholder-registry-token"}`)
+		case r.Header.Get("Authorization") != "Bearer placeholder-registry-token":
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+regHost+`/token",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			http.Redirect(w, r, "https://"+regHost+":443"+r.URL.Path, http.StatusTemporaryRedirect)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	orig := registryTransport
+	t.Cleanup(func() { registryTransport = orig })
+	registryTransport = &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("this registry serves no plain HTTP")
+		},
+		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own server
+			return d.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+	ref, err := name.ParseReference(regHost + "/imagetest/image:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}
+	d := &fakeDaemon{arch: "amd64", store: classicStore}
+	var logs bytes.Buffer
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx = clog.WithLogger(ctx, clog.New(cancelOnWarn{Handler: slog.NewTextHandler(&logs, nil), cancel: cancel}))
+	h := &Host{LoadImagesOverSSH: true, Registry: Registry{Keychain: kc}}
+	err = h.pullImage(ctx, fakeDaemonClient(t, d), ref)
+	if err == nil || !strings.Contains(err.Error(), "Authorization header to another authority") {
+		t.Fatalf("pullImage() = %v, want the redirect refused", err)
+	}
+	if n := redirected.Load(); n != 0 {
+		t.Errorf("registry.example:443 received %d requests, want none", n)
+	}
+	if strings.Contains(err.Error(), "placeholder") || strings.Contains(logs.String(), "placeholder") {
+		t.Errorf("the pull's error or log carries the token: %v\n%s", err, logs.String())
+	}
+	if d.loadRequests != 0 {
+		t.Errorf("load requests = %d, want 0", d.loadRequests)
+	}
 }

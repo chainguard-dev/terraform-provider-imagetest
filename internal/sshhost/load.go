@@ -33,6 +33,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrv1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/client"
@@ -274,6 +275,18 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		(!sameOrigin(prev.Request.URL, req.URL) || !sameAuthority(sentAuthority(prev.Request), sentAuthority(req))) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would resend the request's body, which can carry a credential, to another origin", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
 	}
+	// go-containerregistry's bearer transport sets the registry's token on
+	// every request whose host matches the registry's once default ports
+	// are filled in (matchesHost), a redirected one included, and net/http
+	// keeps an Authorization header across a redirect to the same host and
+	// effective port. So a redirect from https://registry.example to
+	// https://registry.example:443 carries the token, under a Host header a
+	// gateway can route to another backend. A request carrying credentials
+	// never follows a redirect to another origin or Host authority.
+	if prev := req.Response; prev != nil && prev.Request != nil && req.Header.Get("Authorization") != "" &&
+		(!sameOrigin(prev.Request.URL, req.URL) || !sameAuthority(sentAuthority(prev.Request), sentAuthority(req))) {
+		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would send the registry's Authorization header to another authority", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
+	}
 	// net/http sets Referer on each redirect's request to the URL before
 	// it, query and all, unless that one was HTTPS and this one is not. A
 	// presigned blob URL that redirects on to another host would hand that
@@ -359,8 +372,66 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
 	}
+	if resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
+		return limitManifest(req, resp)
+	}
 	return resp, nil
 }
+
+// maxManifestBytes caps a manifest or index response a load reads: the
+// OCI distribution spec has registries accept manifests of at least 4 MiB,
+// and an image's is a few kilobytes. go-containerregistry reads up to
+// 100 MiB of one and decodes it whole, a config descriptor's data member
+// included, before anything can check it; capped here, before it decodes,
+// a config embedded that way stays under maxConfigBytes. Tests lower it.
+var maxManifestBytes int64 = 4 << 20
+
+// isManifestRequest reports whether req, or the request a redirect sent it
+// on from, reads a manifest: its path is /v2/<name>/manifests/<reference>.
+func isManifestRequest(req *http.Request) bool {
+	r := req
+	for r.Response != nil && r.Response.Request != nil {
+		r = r.Response.Request
+	}
+	return strings.HasPrefix(r.URL.Path, "/v2/") && strings.Contains(r.URL.Path, "/manifests/")
+}
+
+// limitManifest refuses resp, a manifest read's 200 response, if it
+// declares more than maxManifestBytes, and otherwise gives it a body that
+// fails once it passes that many bytes, so one streamed without a
+// Content-Length is cut off too.
+func limitManifest(req *http.Request, resp *http.Response) (*http.Response, error) {
+	if resp.ContentLength > maxManifestBytes {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d a load reads", guardOrigin(req.URL), resp.ContentLength, maxManifestBytes)
+	}
+	resp.Body = &cappedBody{rc: resp.Body, left: maxManifestBytes, origin: guardOrigin(req.URL)}
+	return resp, nil
+}
+
+// cappedBody reads rc until more than left bytes have come, then fails.
+type cappedBody struct {
+	rc     io.ReadCloser
+	left   int64
+	origin string
+}
+
+func (b *cappedBody) Read(p []byte) (int, error) {
+	if b.left < 0 {
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, maxManifestBytes)
+	}
+	if int64(len(p)) > b.left+1 {
+		p = p[:b.left+1]
+	}
+	n, err := b.rc.Read(p)
+	b.left -= int64(n)
+	if b.left < 0 {
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads", b.origin, maxManifestBytes)
+	}
+	return n, err
+}
+
+func (b *cappedBody) Close() error { return b.rc.Close() }
 
 // replaceBody closes resp's body and gives it body in its place, with a
 // copy of its headers that describes it.
@@ -439,13 +510,14 @@ func tokenResponse(req *http.Request, resp *http.Response) (*http.Response, erro
 	return resp, nil
 }
 
-// hasToken reports whether raw, a token response's body, is a JSON object
-// with a token or access_token, the ones go-containerregistry uses.
+// hasToken reports whether raw, a token response's body, decodes as
+// go-containerregistry's transport.Token, every field it reads, and has a
+// token or access_token. A body that doesn't decode is replaced too: the
+// decoding error go-containerregistry returns quotes a number that doesn't
+// fit its field (an expires_in past an int, say), and a token service can
+// put a credential there.
 func hasToken(raw []byte) bool {
-	var tok struct {
-		Token       string `json:"token"`
-		AccessToken string `json:"access_token"`
-	}
+	var tok transport.Token
 	return json.Unmarshal(raw, &tok) == nil && (tok.Token != "" || tok.AccessToken != "")
 }
 
@@ -1247,11 +1319,11 @@ func configMatches(img ggcrv1.Image, platform ocispec.Platform) error {
 
 // maxConfigBytes is the largest image config blob a load reads. An image's
 // config is a few kilobytes, its history and labels included; tests lower
-// this. It bounds the config read from the registry, not a config embedded
-// in the manifest's config descriptor (its data member), which
-// go-containerregistry decodes with the manifest; the manifest read's own
-// cap bounds that, and checkConfigSize still refuses a manifest that gives
-// its config a size over this one before anything is sent.
+// this. It bounds the config read from the registry. A config embedded in
+// the manifest's config descriptor (its data member) is decoded with the
+// manifest, which maxManifestBytes caps before it is decoded, and
+// checkConfigSize still refuses a manifest that gives its config a size
+// over this one before anything is sent.
 var maxConfigBytes int64 = 8 << 20
 
 // checkConfigSize returns an error if img's manifest gives its config a
