@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -276,16 +277,27 @@ type crossHostTokens struct {
 }
 
 // crossHostGrant is a challenge's exchange URL (challenges) or the token
-// its exchange returned (grants), with the authority the challenged
-// request was sent to.
+// its exchange returned (grants), as a SHA-256 fingerprint, with the
+// scheme and host of the URL and Host authority the challenged request
+// was sent to. A record is a fixed size apart from those hosts: a realm,
+// or a redirected request's URL, can run to megabytes (net/http allows
+// 10 MiB of response headers), and none of that is kept.
 type crossHostGrant struct {
-	key       string
+	key       [sha256.Size]byte
 	origin    *url.URL
 	authority *url.URL
 }
 
+func newCrossHostGrant(key string, origin, authority *url.URL) crossHostGrant {
+	return crossHostGrant{
+		key:       sha256.Sum256([]byte(key)),
+		origin:    &url.URL{Scheme: origin.Scheme, Host: origin.Host},
+		authority: &url.URL{Scheme: authority.Scheme, Host: authority.Host},
+	}
+}
+
 func (g crossHostGrant) matches(key string, req *http.Request) bool {
-	return g.key == key && sameOrigin(g.origin, req.URL) && sameAuthority(g.authority, sentAuthority(req))
+	return g.key == sha256.Sum256([]byte(key)) && sameOrigin(g.origin, req.URL) && sameAuthority(g.authority, sentAuthority(req))
 }
 
 // maxCrossHostTokens bounds the challenges and grants crossHostTokens keeps;
@@ -315,8 +327,11 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 	if c == nil || resp.StatusCode != http.StatusUnauthorized || req.Header.Get("Authorization") != "" {
 		return
 	}
+	// A /v2/ discovery chain is never followed off its authority (see
+	// RoundTrip), and its challenge is answered with the registry's own
+	// credential, so it grants nothing either way.
 	first := firstRequest(req)
-	if first == req || sameAuthority(first.URL, req.URL) || sameAuthority(first.URL, sentAuthority(req)) {
+	if first == req || isPingRequest(first) || sameAuthority(first.URL, req.URL) || sameAuthority(first.URL, sentAuthority(req)) {
 		return
 	}
 	for _, h := range resp.Header.Values("WWW-Authenticate") {
@@ -330,7 +345,7 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 			continue
 		}
 		c.mu.Lock()
-		c.challenges = appendBounded(c.challenges, crossHostGrant{key: key, origin: req.URL, authority: sentAuthority(req)})
+		c.challenges = appendBounded(c.challenges, newCrossHostGrant(key, req.URL, sentAuthority(req)))
 		c.mu.Unlock()
 	}
 }
@@ -342,12 +357,14 @@ func (c *crossHostTokens) issued(req *http.Request, tok string) {
 	if c == nil || !anonymousExchange(req) {
 		return
 	}
-	key := firstRequest(req).URL.String()
+	key := sha256.Sum256([]byte(firstRequest(req).URL.String()))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, ch := range c.challenges {
 		if ch.key == key {
-			c.grants = appendBounded(c.grants, crossHostGrant{key: tok, origin: ch.origin, authority: ch.authority})
+			g := ch
+			g.key = sha256.Sum256([]byte(tok))
+			c.grants = appendBounded(c.grants, g)
 		}
 	}
 }
@@ -385,12 +402,13 @@ func exchangeURL(realm, scope, service string) (string, bool) {
 	v["scope"] = []string{scope}
 	v.Set("service", service)
 	u.RawQuery = v.Encode()
-	// http.NewRequest parses the string again; key on that form.
-	u, err = url.Parse(u.String())
+	// http.NewRequest parses the string again and drops an empty port
+	// ("auth.example:"); key on the URL it builds.
+	r, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", false
 	}
-	return u.String(), true
+	return r.URL.String(), true
 }
 
 // parseChallenge returns a WWW-Authenticate value's scheme, lower-cased,

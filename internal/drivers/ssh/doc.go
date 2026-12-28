@@ -70,7 +70,8 @@
 //     signed storage tokens the containerd store would keep on the host,
 //     one that names a member twice in an object, one whose config is
 //     over 8 MiB or of unknown size, and one served as a generic type that
-//     names no manifest media type of its own. No
+//     names no manifest media type of its own, unless an index lists it
+//     and so gives its type. No
 //     credential reaches the host. An image whose config or manifest
 //     digest the daemon already has under its loaded name is not sent
 //     again, and each load logs its bytes and time. A by-digest image is

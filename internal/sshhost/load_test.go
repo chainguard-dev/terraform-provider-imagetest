@@ -3544,11 +3544,20 @@ func TestPullImageBearerRedirectAuthority(t *testing.T) {
 // discovery to another authority whose challenge names its own token
 // service, and checks that the pull is refused before that authority, or
 // its token service, receives anything, so the registry's credential
-// never reaches them.
+// never reaches them, and no token is granted to that authority: with an
+// empty keychain and the registry's own signed realm too.
 func TestPullImagePingRedirect(t *testing.T) {
 	const regHost, otherHost = "registry.example", "other.example"
-	for _, target := range []string{"https://" + otherHost + "/v2/", "https://" + regHost + ":443/v2/"} {
-		t.Run(target, func(t *testing.T) {
+	credentialed := Registry{Keychain: registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}}
+	for _, tc := range []struct {
+		name, target, realm string
+		reg                 Registry
+	}{
+		{name: "another host", target: "https://" + otherHost + "/v2/", realm: "https://" + otherHost + "/token", reg: credentialed},
+		{name: "explicit port", target: "https://" + regHost + ":443/v2/", realm: "https://" + otherHost + "/token", reg: credentialed},
+		{name: "explicit port, signed realm, empty keychain", target: "https://" + regHost + ":443/v2/", realm: "https://" + regHost + "/token?signature=placeholder-signature"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var redirected, exchanged atomic.Int32
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
@@ -3557,10 +3566,10 @@ func TestPullImagePingRedirect(t *testing.T) {
 					_, _ = io.WriteString(w, `{"token":"placeholder-other-token"}`)
 				case r.Host != regHost:
 					redirected.Add(1)
-					w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+otherHost+`/token",service="other"`)
+					w.Header().Set("WWW-Authenticate", `Bearer realm="`+tc.realm+`",service="imagetest",scope="repository:imagetest/image:pull"`)
 					w.WriteHeader(http.StatusUnauthorized)
 				case r.URL.Path == "/v2/":
-					http.Redirect(w, r, target, http.StatusFound)
+					http.Redirect(w, r, tc.target, http.StatusFound)
 				default:
 					w.WriteHeader(http.StatusNotFound)
 				}
@@ -3586,7 +3595,7 @@ func TestPullImagePingRedirect(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctx = clog.WithLogger(ctx, clog.New(cancelOnWarn{Handler: slog.NewTextHandler(&logs, nil), cancel: cancel}))
-			h := &Host{LoadImagesOverSSH: true, Registry: Registry{Keychain: registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}}}
+			h := &Host{LoadImagesOverSSH: true, Registry: tc.reg}
 			err = h.pullImage(ctx, fakeDaemonClient(t, d), ref)
 			if err == nil || !strings.Contains(err.Error(), "discovery is not followed to another authority") {
 				t.Fatalf("pullImage() = %v, want the discovery redirect refused", err)
@@ -3813,6 +3822,92 @@ func TestRemoteGetRedirectedRegistryToken(t *testing.T) {
 	}
 	if n := leaked.Load(); n != 0 {
 		t.Errorf("the mirror received the registry's credentials %d times, want none", n)
+	}
+}
+
+// TestRegistryGuardCrossHostRecordSize has many mirrors each answer a
+// redirected read with a usable challenge, whose realm names an empty port
+// as net/http drops it, and a second, unused one whose realm runs to a
+// megabyte. It checks that every mirror's retry carries its token through,
+// and that the guard keeps a fixed-size record per challenge, none of the
+// realms' bytes.
+func TestRegistryGuardCrossHostRecordSize(t *testing.T) {
+	const usable = "https://auth.example:/token"
+	huge := "https://huge.example/token?pad=" + strings.Repeat("a", 1<<20)
+	var minted atomic.Int32
+	inner := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/token" {
+			body := fmt.Sprintf(`{"token":"mirror-%d"}`, minted.Add(1))
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		}
+		if r.Header.Get("Authorization") == "" {
+			h := http.Header{}
+			h.Add("WWW-Authenticate", `Bearer realm="`+usable+`",service="mirror",scope="repository:imagetest/image:pull"`)
+			h.Add("WWW-Authenticate", `Bearer realm="`+huge+`",service="mirror",scope="repository:imagetest/image:pull"`)
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: h, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+	})
+	c := &crossHostTokens{}
+	g := registryGuard{inner: inner, crossHost: c}
+	read := func(target, auth string) error {
+		first := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/imagetest/image/blobs/sha256:0", nil)
+		first.Host = ""
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.Host = ""
+		r.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect, Request: first}
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		resp, err := g.RoundTrip(r)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	for i := range maxCrossHostTokens + 8 {
+		mirror := fmt.Sprintf("https://cdn-%d.example/v2/imagetest/image/blobs/sha256:0", i)
+		if err := read(mirror, ""); err != nil {
+			t.Fatalf("mirror %d's unauthenticated read: %v", i, err)
+		}
+		// The exchange go-containerregistry sends: the realm with scope and
+		// service set, through http.NewRequest, which drops the empty port.
+		u, err := url.Parse(usable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.RawQuery = url.Values{"scope": {"repository:imagetest/image:pull"}, "service": {"mirror"}}.Encode()
+		ex, err := http.NewRequest(http.MethodGet, u.String(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := g.RoundTrip(ex)
+		if err != nil {
+			t.Fatalf("mirror %d's exchange: %v", i, err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, _ := bearerToken(b)
+		if err := read(mirror, "Bearer "+tok); err != nil {
+			t.Fatalf("mirror %d's retry with its token: %v, want it sent", i, err)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	retained := 0
+	for _, list := range [][]crossHostGrant{c.challenges, c.grants} {
+		if len(list) > maxCrossHostTokens {
+			t.Errorf("%d records kept, want at most %d", len(list), maxCrossHostTokens)
+		}
+		for _, r := range list {
+			retained += len(r.key) + len(r.origin.String()) + len(r.authority.String())
+		}
+	}
+	if retained > 64<<10 {
+		t.Errorf("the guard keeps %d bytes of challenge records, want a fixed size per record", retained)
 	}
 }
 
