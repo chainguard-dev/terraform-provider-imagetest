@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth/dockerauthtest"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
@@ -1830,6 +1832,90 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 				t.Errorf("load requests = %d, want 0", d.loadRequests)
 			}
 		})
+	}
+}
+
+// TestLoadImageRedirectedBlobErrorBody checks that a layer read the
+// registry redirects to a presigned URL, which then fails with an error body
+// that repeats the request target, as an object store's does, leaves the
+// signature out of both the load's error and its warning.
+func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
+	const signature = "placeholder-signature"
+	img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := layers[0].Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.New()
+	var storeHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/bucket/"):
+			storeHits.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprintf(w, "<Error><Code>AccessDenied</Code><Resource>%s</Resource></Error>", r.URL.RequestURI())
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()):
+			http.Redirect(w, r, "/bucket/"+layer.Hex+"?X-Amz-Credential=placeholder&X-Amz-Signature="+signature, http.StatusTemporaryRedirect)
+		default:
+			reg.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(repo.Tag("latest"), img); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&logs, nil)))
+	d := &fakeDaemon{arch: "amd64", store: classicStore}
+	err = loadImage(ctx, fakeDaemonClient(t, d), repo.Tag("latest"), Registry{})
+	if err == nil {
+		t.Fatal("loadImage() = nil, want the layer read's error")
+	}
+	if storeHits.Load() == 0 {
+		t.Fatal("the redirect target was never read")
+	}
+	if !strings.Contains(err.Error(), "403") {
+		t.Errorf("loadImage() = %v, want the 403 status in the error", err)
+	}
+	for what, s := range map[string]string{"error": err.Error(), "log": logs.String()} {
+		if strings.Contains(s, signature) || strings.Contains(s, "placeholder") {
+			t.Errorf("the load's %s repeats the presigned query: %s", what, s)
+		}
+	}
+	if !strings.Contains(logs.String(), "image load failed") {
+		t.Errorf("logs = %q, want the load's warning", logs.String())
+	}
+}
+
+// TestRegistryGuardKeepsDirectErrorBody checks that registryGuard passes on
+// the error body of a request that no redirect sent, a token request with
+// its scope query say, since that body is the registry's own diagnostic.
+func TestRegistryGuardKeepsDirectErrorBody(t *testing.T) {
+	const body = `{"errors":[{"code":"DENIED","message":"requested access to the resource is denied"}]}`
+	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	req := httptest.NewRequest(http.MethodGet, "https://registry.example.com/token?scope=repository:a:pull&service=registry", nil)
+	resp, err := g.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != body {
+		t.Errorf("body = %q, want %q", got, body)
 	}
 }
 

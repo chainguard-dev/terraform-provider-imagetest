@@ -261,8 +261,35 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 		}
 	}
+	// A failed request that a redirect sent to a URL with a query, a
+	// presigned blob URL's say, has its response body withheld.
+	// go-containerregistry puts an error response's body in its error
+	// (transport.CheckError), and an object store's error body can repeat
+	// the request target, signature and all, in a form (a path-absolute
+	// "/bucket/key?X-Amz-Signature=...", or inside XML) that
+	// redactURLQueries doesn't recognize. The status still reaches the
+	// error. A request the registry or its token realm is sent directly
+	// keeps its body, the registry's own diagnostics: go-containerregistry
+	// puts no credential in such a request's query.
+	if resp.StatusCode >= http.StatusBadRequest && req.Response != nil && req.URL.RawQuery != "" {
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(strings.NewReader(withheldBody))
+		resp.ContentLength = int64(len(withheldBody))
+		h := resp.Header.Clone()
+		if h == nil {
+			h = http.Header{}
+		}
+		resp.Header = h
+		resp.Header.Del("Content-Length")
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	return resp, nil
 }
+
+// withheldBody replaces the body of an error response that registryGuard
+// withholds.
+const withheldBody = "(response body withheld: the request was redirected to a URL with a query, which the body may repeat)"
 
 // isFollowedRedirect reports whether net/http's client follows a response
 // with status code, and so parses its Location (http.redirectBehavior).
