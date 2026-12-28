@@ -1,15 +1,20 @@
 package provider
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/google"
+	"golang.org/x/oauth2"
 )
 
 // fakeGcloud writes a gcloud stand-in that runs script, and returns its
@@ -176,5 +181,54 @@ func TestGoogleKeychainSharesAttempt(t *testing.T) {
 	}
 	if n := strings.Count(string(out), "run"); n != 1 {
 		t.Errorf("gcloud ran %d times for 4 concurrent resolves, want once", n)
+	}
+}
+
+// failingTokenSource is a token endpoint in an outage: each Token call
+// counts itself, blocks until release is closed, and fails.
+type failingTokenSource struct {
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func (s *failingTokenSource) Token() (*oauth2.Token, error) {
+	s.calls.Add(1)
+	<-s.release
+	return nil, errors.New("token endpoint unavailable")
+}
+
+// TestCoalescedAuthCancelledCallers has callers, through detachedAuth as
+// the provider's registry reads do, ask for a token whose refresh hangs
+// and then fails, and give up when their contexts end. They share one
+// token call and start no other after they return; a fresh caller after
+// that call failed starts a new one.
+func TestCoalescedAuthCancelledCallers(t *testing.T) {
+	src := &failingTokenSource{release: make(chan struct{})}
+	expired := &oauth2.Token{AccessToken: "expired", Expiry: time.Now().Add(-time.Hour)}
+	auth := detachedAuth{&coalescedAuth{inner: google.NewTokenSourceAuthenticator(oauth2.ReuseTokenSource(expired, src))}}
+
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			if _, err := authn.Authorization(ctx, auth); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Authorization() = %v, want the context's deadline", err)
+			}
+		})
+	}
+	wg.Wait()
+	close(src.release)
+	// Give any token call a cancelled caller left queued time to run.
+	time.Sleep(200 * time.Millisecond)
+	if n := src.calls.Load(); n != 1 {
+		t.Fatalf("the token source ran %d times for cancelled callers, want 1 shared call", n)
+	}
+
+	if _, err := authn.Authorization(t.Context(), auth); err == nil {
+		t.Fatal("Authorization() succeeded, want the token source's failure")
+	}
+	if n := src.calls.Load(); n != 2 {
+		t.Errorf("the token source ran %d times in all, want a fresh caller to retry once", n)
 	}
 }
