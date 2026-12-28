@@ -1559,6 +1559,10 @@ func TestLoadImageRawPreflight(t *testing.T) {
 		// The member comes last, so it overrides the manifest's own.
 		{name: "manifest whose mediaType is an OCI index", layers: 2, manifest: member(`"mediaType":"application/vnd.oci.image.index.v1+json"`), wantErr: "an index type"},
 		{name: "manifest whose mediaType is a Docker manifest list", layers: 2, manifest: member(`"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json"`), wantErr: "an index type"},
+		// A second layers member, which Go's decoders keep, hides the
+		// first one's descriptors from the check but not from the archive.
+		{name: "manifest with a second layers member", layers: 2, manifest: member(`"layers":[]`), wantErr: "names a member twice"},
+		{name: "manifest with a Layers member", layers: 2, manifest: member(`"Layers":[]`), wantErr: "names a member twice"},
 	} {
 		for _, store := range stores {
 			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
@@ -1658,7 +1662,12 @@ func TestLoadImageDescriptorURLs(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, path, urls, wantErr string
+		raw                       string // if set, the descriptor's urls member as raw JSON, members after it included
 	}{
+		// A later urls member, which Go's decoders keep, would hide the
+		// signed URL from the check, while the archive sends it.
+		{name: "signed URL then a null urls member", path: "layers.1", raw: `"urls":` + signedURL + `,"urls":null`, wantErr: "names a member twice"},
+		{name: "signed URL then an empty URLs member", path: "config", raw: `"urls":` + signedURL + `,"URLs":[]`, wantErr: "names a member twice"},
 		{name: "signed URL on a layer", path: "layers.1", urls: signedURL, wantErr: "layer 1 descriptor lists download URLs"},
 		{name: "signed URL on the config", path: "config", urls: signedURL, wantErr: "config descriptor lists download URLs"},
 		{name: "signed URL on the subject", path: "subject", urls: signedURL, wantErr: "subject descriptor lists download URLs"},
@@ -1667,7 +1676,14 @@ func TestLoadImageDescriptorURLs(t *testing.T) {
 	} {
 		for _, store := range stores {
 			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
-				ref := pushContentTypeImage(t, linuxAMD64, types.OCIManifestSchema1, setURLs(t, tc.path, tc.urls))
+				edit := setURLs(t, tc.path, tc.urls)
+				if tc.raw != "" {
+					placeholder := setURLs(t, tc.path, `"RAW"`)
+					edit = func(b []byte) []byte {
+						return bytes.Replace(placeholder(b), []byte(`"urls":"RAW"`), []byte(tc.raw), 1)
+					}
+				}
+				ref := pushContentTypeImage(t, linuxAMD64, types.OCIManifestSchema1, edit)
 				d := &fakeDaemon{arch: "amd64", store: store}
 				cli := fakeDaemonClient(t, d)
 
@@ -1692,6 +1708,132 @@ func TestLoadImageDescriptorURLs(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestLoadImageConfigSize loads images whose manifest gives the config a
+// size over maxConfigBytes, or -1 (unknown), which go-containerregistry
+// reads to the end of a response a registry can stream without end. Each
+// is refused before the config is read at all.
+func TestLoadImageConfigSize(t *testing.T) {
+	orig := maxConfigBytes
+	maxConfigBytes = 1 << 10
+	t.Cleanup(func() { maxConfigBytes = orig })
+	for _, tc := range []struct {
+		name     string
+		pad      int  // bytes of label added to the config
+		unknown  bool // the manifest gives the config's size as -1, and the registry streams it
+		index    bool // the image is the child of an index
+		wantSize string
+	}{
+		{name: "declared size over the limit", pad: 2 << 10, wantSize: "size of 2"},
+		{name: "unknown size, streamed", unknown: true, wantSize: "size of -1"},
+		{name: "declared size over the limit in an index", pad: 2 << 10, index: true, wantSize: "size of 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawConfig, layers := imageBlobs(t, linuxAMD64, "sha256", "sha256", "sha256")
+			config := rawConfig
+			if tc.pad > 0 {
+				var cfg ggcrv1.ConfigFile
+				if err := json.Unmarshal(rawConfig.b, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Config.Labels = map[string]string{"pad": strings.Repeat("x", tc.pad)}
+				b, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				config = newRawBlob(t, "sha256", types.OCIConfigJSON, b)
+			}
+			configPath := "/blobs/" + config.h.String()
+
+			reg := registry.New()
+			var mu sync.Mutex
+			manifests := map[string]rawManifest{}
+			var configReads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, configPath) {
+					configReads.Add(1)
+					if tc.unknown {
+						// No Content-Length: chunks until 4 MiB, far over
+						// the limit, or the client gives up.
+						chunk := bytes.Repeat([]byte("x"), 64<<10)
+						for range 64 {
+							if _, err := w.Write(chunk); err != nil {
+								return
+							}
+							if f, ok := w.(http.Flusher); ok {
+								f.Flush()
+							}
+						}
+						return
+					}
+				}
+				if _, d, ok := strings.Cut(r.URL.Path, "/manifests/"); ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+					mu.Lock()
+					m, ok := manifests[d]
+					mu.Unlock()
+					if ok {
+						w.Header().Set("Content-Type", string(m.mt))
+						w.Header().Set("Docker-Content-Digest", d)
+						w.Header().Set("Content-Length", strconv.Itoa(len(m.b)))
+						if r.Method == http.MethodGet {
+							_, _ = w.Write(m.b)
+						}
+						return
+					}
+				}
+				reg.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/config-size")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range append([]rawBlob{config}, layers...) {
+				if err := remote.WriteLayer(repo, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			configReads.Store(0)
+			serve := func(mt types.MediaType, v any) ocispec.Descriptor {
+				b, err := json.Marshal(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := sha256Digest(b)
+				mu.Lock()
+				manifests[d] = rawManifest{b: b, mt: mt}
+				mu.Unlock()
+				return ocispec.Descriptor{MediaType: string(mt), Digest: digest.Digest(d), Size: int64(len(b))}
+			}
+			m := ocispec.Manifest{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageManifest, Config: config.descriptor()}
+			if tc.unknown {
+				m.Config.Size = -1
+			}
+			for _, l := range layers {
+				m.Layers = append(m.Layers, l.descriptor())
+			}
+			desc := serve(types.OCIManifestSchema1, m)
+			ref := repo.Digest(desc.Digest.String())
+			if tc.index {
+				desc.Platform = &ocispec.Platform{OS: "linux", Architecture: "amd64"}
+				idx := serve(types.OCIImageIndex, ocispec.Index{SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{desc}})
+				ref = repo.Digest(idx.Digest.String())
+			}
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+
+			err = loadImage(t.Context(), fakeDaemonClient(t, d), ref, Registry{})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSize) || !strings.Contains(err.Error(), "a load reads a config of 0 to 1024 bytes") {
+				t.Fatalf("loadImage() = %v, want an error with %q and the limit", err, tc.wantSize)
+			}
+			if n := configReads.Load(); n != 0 {
+				t.Errorf("config reads = %d, want 0: the size is refused before the config is read", n)
+			}
+			if d.loadRequests != 0 {
+				t.Errorf("load requests = %d, want 0", d.loadRequests)
+			}
+		})
 	}
 }
 
@@ -1823,10 +1965,22 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 	// as an S3-compatible blob store's presigned URL carries one. A refused
 	// redirect's error must not repeat it.
 	const presigned = "?X-Amz-Credential=placeholder&X-Amz-Signature=placeholder-signature"
+	// bearer answers 401 with a Bearer challenge whose realm is realm on the
+	// registry's host. The token requests in these cases all fail, so no
+	// request ever carries a token.
+	bearer := func(w http.ResponseWriter, realm string) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+host+realm+`",service="imagetest"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}
+	// tokenHost is another public HTTPS origin a token service may
+	// redirect to. The test's TLS dialer reaches the registry's own
+	// server for it, which counts its requests as foreign.
+	const tokenHost = "tokens.example.com"
 	for _, tc := range []struct {
 		name     string
-		registry http.HandlerFunc // over HTTPS; nil when HTTPS connections fail
-		wantErr  string           // empty for any error
+		registry http.HandlerFunc    // over HTTPS; nil when HTTPS connections fail
+		auth     authn.Authenticator // the keychain's; nil for basic credentials
+		wantErr  string              // empty for any error
 	}{
 		{name: "registry only on plain HTTP", wantErr: "plain HTTP"},
 		// go-containerregistry refuses this realm itself, before any request.
@@ -1859,6 +2013,41 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			http.Redirect(w, r, "https://"+host+r.URL.Path+presigned, http.StatusTemporaryRedirect)
 		}},
+		// The ping and the token request have net/http's redirect limit, or
+		// go-containerregistry's realm check with the same one, whose error
+		// quotes the raw Location of the redirect it refuses: a relative
+		// one with a query carries it past redactURLQueries.
+		{name: "relative redirect loop on the ping", wantErr: fmt.Sprintf("stopped after %d redirects", maxRedirects), registry: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "/v2/"+presigned)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}},
+		{name: "relative redirect loop on the token realm", wantErr: fmt.Sprintf("stopped after %d redirects", maxRedirects), registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Header().Set("Location", "/token"+presigned)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		// An identity token makes the token request an OAuth POST with the
+		// refresh token in its body, which net/http resends on a 307.
+		{name: "token redirect to another origin", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), wantErr: "to another origin", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				http.Redirect(w, r, "https://"+tokenHost+"/token", http.StatusTemporaryRedirect)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		// A realm with a query of its own, which the token service's error
+		// body repeats in a path-only form.
+		{name: "token service error repeating the realm query", wantErr: "403", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprintf(w, `{"errors":[{"code":"DENIED","message":"denied %s"}]}`, r.URL.RequestURI())
+				return
+			}
+			bearer(w, "/token"+presigned)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -1876,10 +2065,15 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			// tlsHits counts the registry's requests. Past 50 it stops
 			// redirecting, so a broken limit fails the count below instead
 			// of growing without end.
-			var tlsHits atomic.Int32
+			var tlsHits, foreign atomic.Int32
 			tlsAddr := ""
 			if tc.registry != nil {
 				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Host != host {
+						foreign.Add(1)
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
 					if tlsHits.Add(1) > 50 {
 						w.WriteHeader(http.StatusNotFound)
 						return
@@ -1908,16 +2102,28 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			kc := registryKeychain{registry: host, auth: &authn.Basic{Username: "user", Password: "secret"}}
+			auth := tc.auth
+			if auth == nil {
+				auth = &authn.Basic{Username: "user", Password: "secret"}
+			}
+			kc := registryKeychain{registry: host, auth: auth}
 			d := &fakeDaemon{arch: "amd64", store: classicStore}
 			cli := fakeDaemonClient(t, d)
 
-			err = loadImage(t.Context(), cli, ref, Registry{Keychain: kc})
+			var logs bytes.Buffer
+			ctx := clog.WithLogger(t.Context(), clog.New(slog.NewTextHandler(&logs, nil)))
+			err = loadImage(ctx, cli, ref, Registry{Keychain: kc})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
 			}
-			if strings.Contains(err.Error(), "placeholder") {
-				t.Errorf("loadImage() = %v, want no presigned query credential in the error", err)
+			// pullImage's retry warning logs this error as it is.
+			for what, s := range map[string]string{"error": err.Error(), "log": logs.String()} {
+				if strings.Contains(s, "placeholder") {
+					t.Errorf("the load's %s carries the presigned query credential: %s", what, s)
+				}
+			}
+			if n := foreign.Load(); n != 0 {
+				t.Errorf("another origin received %d requests, want none", n)
 			}
 			mu.Lock()
 			defer mu.Unlock()

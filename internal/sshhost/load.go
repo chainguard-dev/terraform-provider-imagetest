@@ -3,6 +3,7 @@ package sshhost
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
@@ -207,7 +209,7 @@ var registryTransport http.RoundTripper = remote.DefaultTransport
 const maxRedirects = 10
 
 // registryGuard sends a registry request through inner, and refuses it
-// instead in two cases. Every request of a read, token requests and each
+// instead in three cases. Every request of a read, token requests and each
 // redirect included, passes through here.
 //   - Plain HTTP to a host that is not loopback. go-containerregistry falls
 //     back to HTTP when HTTPS fails for a registry on a private (RFC 1918)
@@ -221,11 +223,14 @@ const maxRedirects = 10
 //     (checkRedirectSSRF) replaces net/http's limit and allows any number of
 //     redirects to the registry's own host, so a registry that redirects to
 //     itself would hold the load, and every request of the chain, in memory
-//     for as long as its context lasts.
+//     for as long as its context lasts. The response offering that redirect
+//     is refused, so no client's redirect check quotes its Location.
+//   - A redirect that would resend a request's body to another origin.
 //
-// It also sends no request's Referer, and withholds the body of a response
-// that a redirected request with a query got and that was not 200 OK, as
-// RoundTrip describes: either could carry a presigned blob URL's signature.
+// It also sends no request's Referer, and withholds the body of a non-200
+// response to a request whose query the registry client didn't set alone,
+// as RoundTrip describes: either could carry a presigned or signed URL's
+// signature.
 type registryGuard struct{ inner http.RoundTripper }
 
 func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -246,6 +251,14 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if hops >= maxRedirects {
 		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", guardOrigin(req.URL), maxRedirects))
+	}
+	// net/http resends a request's body on a 307 or 308 redirect, to any
+	// host. go-containerregistry's OAuth token request is a POST whose body
+	// carries the caller's refresh token (an identity token), and its realm
+	// redirect check lets a token service send it to another public HTTPS
+	// origin, so a body never follows a redirect off its origin.
+	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody && !sameOrigin(prev.Request.URL, req.URL) {
+		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would resend the request's body, which can carry a credential, to another origin", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
 	}
 	// net/http sets Referer on each redirect's request to the URL before
 	// it, query and all, unless that one was HTTPS and this one is not. A
@@ -273,6 +286,16 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("refusing the redirect from %s: its Location header is not a valid URL", guardOrigin(req.URL))
 			}
+			// The redirect check of the client that sent req (net/http's
+			// default, or go-containerregistry's realm check) refuses the
+			// maxRedirects-th redirect before that request reaches here,
+			// and its error quotes the raw Location, which a relative one
+			// ("/token?credential=...") carries past redactURLQueries. So
+			// the response offering that redirect is refused here instead.
+			if hops+1 >= maxRedirects {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("refusing %s: stopped after %d redirects", guardOrigin(req.URL), maxRedirects)
+			}
 		}
 	}
 	// A request that a redirect sent to a URL with a query, a presigned
@@ -286,10 +309,13 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// the request target, signature and all, in a form (a path-absolute
 	// "/bucket/key?X-Amz-Signature=...", or inside XML) that
 	// redactURLQueries doesn't recognize. The status and headers stay, so
-	// the status still reaches the error. A request the registry or its token realm is sent directly
-	// keeps its body, the registry's own diagnostics: go-containerregistry
-	// puts no credential in such a request's query.
-	if resp.StatusCode != http.StatusOK && req.Response != nil && req.URL.RawQuery != "" {
+	// the status still reaches the error. A request sent directly to the
+	// registry or its token realm keeps its body, the registry's own
+	// diagnostics, unless its query carries something go-containerregistry
+	// didn't put there (see realmQuery): a Bearer challenge's realm can
+	// bring a query of its own, a signed one say, which the token
+	// service's error body can repeat in the same path-only form.
+	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(strings.NewReader(withheldBody))
 		resp.ContentLength = int64(len(withheldBody))
@@ -307,7 +333,31 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // withheldBody replaces the body of a non-200 response that registryGuard
 // withholds.
-const withheldBody = "(response body withheld: the request was redirected to a URL with a query, which the body may repeat)"
+const withheldBody = "(response body withheld: the request's URL has a query the registry client didn't set, which the body may repeat)"
+
+// realmQuery reports whether req, sent directly rather than by a redirect,
+// has a query that go-containerregistry didn't build: its registry reads
+// send none, and its token GET (refreshBasic) sets only scope and service
+// over the realm's own query. Its OAuth token POST (refreshOauth) sends the
+// realm URL as the challenge gave it, so any query on a request other than
+// a GET or HEAD is the realm's.
+func realmQuery(req *http.Request) bool {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return req.URL.RawQuery != ""
+	}
+	for k := range req.URL.Query() {
+		if k != "scope" && k != "service" {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOrigin reports whether a and b have the same scheme and host, the
+// port included, as net/http compares them for a redirect's headers.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
 
 // isFollowedRedirect reports whether net/http's client follows a response
 // with status code, and so parses its Location (http.redirectBehavior).
@@ -434,6 +484,9 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 		if err := isRunnable(img); err != nil {
 			return nil, fmt.Errorf("%s can't be run: %w", ref, err)
 		}
+		if err := checkConfigSize(img); err != nil {
+			return nil, fmt.Errorf("%s can't be loaded over ssh: %w", ref, err)
+		}
 		if err := configMatches(img, platform); err != nil {
 			return nil, fmt.Errorf("%s can't run on the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
 		}
@@ -532,6 +585,9 @@ func imageFromIndex(idx ggcrv1.ImageIndex, platform ocispec.Platform) (ggcrv1.Im
 				continue
 			} else if err != nil {
 				return nil, err
+			}
+			if err := checkConfigSize(img); err != nil {
+				return nil, fmt.Errorf("%s: %w", desc.Digest, err)
 			}
 			if err := configMatches(img, platform); errors.Is(err, errNoMatch) {
 				skipped = append(skipped, fmt.Sprintf("%s (%v)", desc.Digest, err))
@@ -652,6 +708,9 @@ func checkManifest(img ggcrv1.Image) error {
 	case types.OCIImageIndex, types.DockerManifestList:
 		return fmt.Errorf("its manifest's mediaType member is %q, an index type, which the containerd image store refuses", mt)
 	}
+	if err := checkRepeatedMembers(raw); err != nil {
+		return err
+	}
 	const republish = "lists download URLs (urls), which may carry signed storage tokens and would be copied to the host with the manifest; republish the image without them, or have the daemon pull it"
 	if doc.Config.hasURLs() {
 		return errors.New("its manifest's config descriptor " + republish)
@@ -665,6 +724,80 @@ func checkManifest(img ggcrv1.Image) error {
 		return errors.New("its manifest's subject descriptor " + republish)
 	}
 	return nil
+}
+
+// checkRepeatedMembers returns an error if any object in raw, a JSON
+// document, names a member twice, names compared as Go's encoding/json
+// matches them to fields: whatever their case. Go keeps a repeated
+// member's last value, so a descriptor with "urls":[...] and then
+// "urls":null, or a manifest with a second, empty layers member, would
+// pass checkManifest while the archive still sends the manifest as the
+// registry served it, the first value and all. The error names neither
+// the member nor its value, either of which may carry a signed URL.
+func checkRepeatedMembers(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for dec.More() {
+				k, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, _ := k.(string)
+				f := foldName(key)
+				if seen[f] {
+					return errRepeatedMember
+				}
+				seen[f] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token() // }
+			return err
+		case json.Delim('['):
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token() // ]
+			return err
+		}
+		return nil
+	}
+	if err := walk(); err != nil {
+		if errors.Is(err, errRepeatedMember) {
+			return errors.New("its manifest has an object that names a member twice, whose first value the archive would send while this check reads the last; republish the image without repeated members")
+		}
+		return fmt.Errorf("reading the image manifest: %w", err)
+	}
+	return nil
+}
+
+var errRepeatedMember = errors.New("repeated member")
+
+// foldName returns s with each rune replaced by the least rune of its
+// Unicode simple case-folding orbit, so two names that strings.EqualFold
+// matches, as Go's encoding/json matches a member to a field, give the
+// same result.
+func foldName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
 }
 
 // urlsMember is the urls member of an OCI descriptor, decoded raw so that
@@ -799,6 +932,30 @@ func configMatches(img ggcrv1.Image, platform ocispec.Platform) error {
 	}
 	if !platforms.OnlyStrict(platform).Match(p) {
 		return fmt.Errorf("%w: its config is for %s", errNoMatch, platforms.FormatAll(p))
+	}
+	return nil
+}
+
+// maxConfigBytes is the largest image config a load reads. An image's
+// config is a few kilobytes, its history and labels included; tests lower
+// this.
+var maxConfigBytes int64 = 8 << 20
+
+// checkConfigSize returns an error if img's manifest gives its config a
+// size above maxConfigBytes, or a negative one, before anything reads the
+// config. go-containerregistry reads a config whole into memory, up to the
+// size the manifest gives it (verify.ReadCloser), and a size of -1 means
+// unknown: it then reads to the end of the response, which a registry can
+// stream without end. remoteImage and imageFromIndex run it before
+// configMatches, the first read of an image's config, so no registry can
+// make the provider hold more than maxConfigBytes of config.
+func checkConfigSize(img ggcrv1.Image) error {
+	m, err := img.Manifest()
+	if err != nil {
+		return fmt.Errorf("reading the image manifest: %w", err)
+	}
+	if size := m.Config.Size; size < 0 || size > maxConfigBytes {
+		return fmt.Errorf("its manifest gives its config a size of %d bytes, and a load reads a config of 0 to %d bytes", size, maxConfigBytes)
 	}
 	return nil
 }
