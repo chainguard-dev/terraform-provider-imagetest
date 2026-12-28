@@ -96,6 +96,9 @@ type fakeDaemon struct {
 	// pullAuth holds the X-Registry-Auth header of each pull
 	// (/images/create) the daemon received, which it answers with success.
 	pullAuth []string
+	// credHeaders holds each X-Registry-Auth or Authorization header any
+	// request to the daemon carried.
+	credHeaders []string
 
 	// failLoad answers a load with an error in the stream.
 	failLoad string
@@ -118,6 +121,13 @@ var apiVersionPrefix = regexp.MustCompile(`^/v[0-9.]+`)
 
 func (d *fakeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := apiVersionPrefix.ReplaceAllString(r.URL.Path, "")
+	for _, k := range []string{"X-Registry-Auth", "Authorization"} {
+		if v := r.Header.Values(k); len(v) > 0 {
+			d.mu.Lock()
+			d.credHeaders = append(d.credHeaders, k)
+			d.mu.Unlock()
+		}
+	}
 	switch {
 	case path == "/version":
 		_ = json.NewEncoder(w).Encode(map[string]string{"Os": "linux", "Arch": d.arch, "ApiVersion": "1.51"})
@@ -814,6 +824,12 @@ func TestLoadImageRegistryKeychain(t *testing.T) {
 	img, ok := d.lookup(LoadedName(ref).String())
 	if want := wantID(t, classicStore, images[1]); !ok || img.ID != want {
 		t.Errorf("daemon has %s as %q, want the arm64 image's ID %s", LoadedName(ref), img.ID, want)
+	}
+	// The keychain's credential stays on the provider's side: no request
+	// to the daemon carries a registry or HTTP credential, and the daemon
+	// is never asked to pull.
+	if len(d.credHeaders) != 0 || len(d.pullAuth) != 0 {
+		t.Errorf("daemon received credential headers %q and %d pulls, want none", d.credHeaders, len(d.pullAuth))
 	}
 }
 
