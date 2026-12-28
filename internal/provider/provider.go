@@ -8,6 +8,7 @@ import (
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/o11y"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -29,6 +30,20 @@ type ImageTestProvider struct {
 
 	// repo exists strictly for testing
 	repo string
+
+	// keychain exists strictly for testing: the provider store's keychain
+	// tries it before its own (see storeKeychain), so a test can give the
+	// provider a registry credential that Docker's config doesn't hold.
+	keychain authn.Keychain
+}
+
+// storeKeychain is the keychain the provider's store reads registries with.
+func (p *ImageTestProvider) storeKeychain() authn.Keychain {
+	kc := newStoreKeychain()
+	if p.keychain != nil {
+		kc = authn.NewMultiKeychain(p.keychain, kc)
+	}
+	return kc
 }
 
 // ImageTestProviderModel describes the provider data model.
@@ -68,7 +83,7 @@ func (p *ImageTestProvider) Schema(ctx context.Context, req provider.SchemaReque
 		Attributes: map[string]schema.Attribute{
 			"repo": schema.StringAttribute{
 				Optional:    true,
-				Description: "The target repository the provider will use for pushing/pulling dynamically built images.",
+				Description: "The target repository the provider will use for pushing/pulling dynamically built images. The provider reads a registry over HTTPS first, and also tries plain HTTP, when HTTPS fails or has not answered within a short delay, only for a registry named `localhost:<port>` (a bare `localhost` gets HTTPS only), a `*.localhost` name, `127.0.0.1`, `[::1]` or a private (RFC 1918) address, and sends it only when that address is loopback once resolved, as Docker pulls by default; serve any other registry, a `*.local` name included, over HTTPS.",
 			},
 			"extra_repos": schema.ListAttribute{
 				Optional:    true,
@@ -175,7 +190,7 @@ func (p *ImageTestProvider) Configure(ctx context.Context, req provider.Configur
 		}
 	}
 
-	store, err := NewProviderStore(repo)
+	store, err := newProviderStore(repo, p.storeKeychain())
 	if err != nil {
 		resp.Diagnostics.AddError("failed to create provider store", err.Error())
 		return

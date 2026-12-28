@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
@@ -18,7 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -116,7 +119,10 @@ exec /usr/sbin/sshd -D -e \
 // and no egress: its host's firewall lets out only replies to the SSH
 // sessions. The image under test is served from this process on
 // 127.0.0.1, which the daemon couldn't reach anyway, so only a load puts
-// it there. The sandbox also has the daemon try a pull from a listener in
+// it there. That registry requires a credential that only the provider's
+// keychain holds (ImageTestProvider.keychain): Docker's config has none
+// for it, so the load must read with the provider's keychain, not fall
+// back to Docker's. The sandbox also has the daemon try a pull from a listener in
 // this process, which must fail and must see no connection.
 //
 // It needs a Docker daemon that can run privileged containers, and the
@@ -138,7 +144,12 @@ func TestAccTestsResourceSSHLoadImages(t *testing.T) {
 
 	repo := testRegistry(t, ctx)
 	hostImage := buildSSHHostImage(t, ctx, cli)
-	canary := serveCanary(t)
+	canary, canaryAuth := serveCanary(t)
+	// Docker's config, which a load falls back to without the provider's
+	// keychain, must hold no credential for the canary's registry.
+	if err := keychainHoldsNoCredential(dockerauth.Keychain, canary.Context()); err != nil {
+		t.Fatal(err)
+	}
 	egress := listenEgressCanary(t)
 
 	for _, store := range []string{"classic", "containerd"} {
@@ -150,7 +161,7 @@ func TestAccTestsResourceSSHLoadImages(t *testing.T) {
 			resource.Test(t, resource.TestCase{
 				PreCheck: func() { testAccPreCheck(t) },
 				ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
-					"imagetest": providerserver.NewProtocol6WithError(&ImageTestProvider{repo: repo}),
+					"imagetest": providerserver.NewProtocol6WithError(&ImageTestProvider{repo: repo, keychain: canaryAuth}),
 				},
 				Steps: []resource.TestStep{{
 					Config: fmt.Sprintf(`
@@ -343,8 +354,9 @@ func startSSHHost(t *testing.T, ctx context.Context, cli *client.Client, hostIma
 }
 
 // serveCanary copies sshCanarySource, all of its platforms, into a
-// registry in this process on 127.0.0.1, and returns it by digest.
-func serveCanary(t *testing.T) name.Digest {
+// registry in this process on 127.0.0.1 that requires a basic credential,
+// and returns it by digest with a keychain that holds that credential.
+func serveCanary(t *testing.T) (name.Digest, authn.Keychain) {
 	t.Helper()
 	src, err := name.ParseReference(sshCanarySource)
 	if err != nil {
@@ -354,20 +366,43 @@ func serveCanary(t *testing.T) name.Digest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(registry.New())
+	cred := &authn.Basic{Username: "imagetest", Password: uuid.NewString()}
+	reg := registry.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != cred.Username || p != cred.Password {
+			w.Header().Set("WWW-Authenticate", `Basic realm="imagetest-canary"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		reg.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	dst, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/canary")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := remote.WriteIndex(dst.Tag("latest"), idx); err != nil {
+	if err := remote.WriteIndex(dst.Tag("latest"), idx, remote.WithAuth(cred)); err != nil {
 		t.Fatal(err)
 	}
 	d, err := idx.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dst.Digest(d.String())
+	return dst.Digest(d.String()), registryKeychain{registry: dst.RegistryStr(), auth: cred}
+}
+
+// registryKeychain resolves registry to auth, and anything else to
+// anonymous.
+type registryKeychain struct {
+	registry string
+	auth     authn.Authenticator
+}
+
+func (k registryKeychain) Resolve(r authn.Resource) (authn.Authenticator, error) {
+	if r.RegistryStr() == k.registry {
+		return k.auth, nil
+	}
+	return authn.Anonymous, nil
 }
 
 // egressCanary is a TCP listener on every interface of this machine that
@@ -504,4 +539,45 @@ func removeOnCleanup(t *testing.T, what string, remove func(context.Context) err
 			t.Errorf("removing %s: %v", what, err)
 		}
 	})
+}
+
+// keychainHoldsNoCredential returns an error naming repo's registry if kc
+// resolves a credential for it. The error never carries the authenticator
+// or what it holds: a configured credential helper could answer with a
+// real credential.
+func keychainHoldsNoCredential(kc authn.Keychain, repo name.Repository) error {
+	auth, err := kc.Resolve(repo)
+	if err != nil {
+		return fmt.Errorf("resolving %s from Docker's config: %w", repo.RegistryStr(), err)
+	}
+	if auth != authn.Anonymous {
+		return fmt.Errorf("Docker's config returned a credential for %s, want none", repo.RegistryStr())
+	}
+	return nil
+}
+
+// TestKeychainHoldsNoCredential checks that the canary's Docker config
+// check names the registry a credential was found for, without the
+// credential, and passes for a keychain with none.
+func TestKeychainHoldsNoCredential(t *testing.T) {
+	repo, err := name.NewRepository("canary.example/imagetest/canary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, auth := range []authn.Authenticator{
+		&authn.Basic{Username: "placeholder-user", Password: "placeholder-secret"},
+		&authn.Bearer{Token: "placeholder-secret"},
+		authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-secret"}),
+	} {
+		err := keychainHoldsNoCredential(registryKeychain{registry: "canary.example", auth: auth}, repo)
+		if err == nil || !strings.Contains(err.Error(), "canary.example") {
+			t.Errorf("keychainHoldsNoCredential(%T) = %v, want an error naming the registry", auth, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "placeholder") {
+			t.Errorf("keychainHoldsNoCredential(%T) = %q, which carries the credential", auth, err)
+		}
+	}
+	if err := keychainHoldsNoCredential(authn.NewMultiKeychain(), repo); err != nil {
+		t.Errorf("keychainHoldsNoCredential(empty keychain) = %v, want nil", err)
+	}
 }
