@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -245,8 +246,9 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	// A hostless URL ("https:/token?sig=...", a Bearer realm whose gateway
-	// dropped the authority) reaches no registry; refused before net/http
-	// formats it.
+	// dropped the authority) reaches no registry. net/http's *url.Error
+	// still quotes it whole around this refusal, and redactURLQueries cuts
+	// its query from that error.
 	if req.URL.Hostname() == "" {
 		return refuse(errors.New("refusing a registry request whose URL has no host"))
 	}
@@ -268,7 +270,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// redirect check lets a token service send it to another public HTTPS
 	// origin, so a body never follows a redirect off its origin.
 	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody &&
-		(!sameOrigin(prev.Request.URL, req.URL) || !sameOrigin(sentAuthority(prev.Request), sentAuthority(req))) {
+		(!sameOrigin(prev.Request.URL, req.URL) || !sameAuthority(sentAuthority(prev.Request), sentAuthority(req))) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would resend the request's body, which can carry a credential, to another origin", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
 	}
 	// net/http sets Referer on each redirect's request to the URL before
@@ -516,18 +518,27 @@ func realmQuery(req *http.Request) bool {
 	return false
 }
 
-// sameOrigin reports whether a and b are the same origin as the transport
-// dials it, and name the same HTTP authority: scheme, the host in the ASCII
-// form net/http looks up (IDNA's lookup profile), the host in the form
-// net/http writes in the Host header (raw Punycode, which maps nothing: a
-// fullwidth letter looks up as its ASCII one but is sent as another
-// authority, which a gateway can route elsewhere), and the effective port,
-// a default one explicit or not. A host either can't normalize is never
-// the same origin, so a body never follows a redirect whose destination
-// can't be told apart.
+// sameOrigin reports whether the transport dials a and b at the same
+// origin: scheme, the host in the ASCII form net/http looks up (IDNA's
+// lookup profile), and the effective port, a default one explicit or not.
+// A host with no lookup form is never the same origin, so a body never
+// follows a redirect whose destination can't be told apart.
 func sameOrigin(a, b *url.URL) bool {
-	ka, oka := dialOrigin(a)
-	kb, okb := dialOrigin(b)
+	ka, oka := hostOrigin(a, idna.Lookup)
+	kb, okb := hostOrigin(b, idna.Lookup)
+	return oka && okb && ka == kb
+}
+
+// sameAuthority reports whether a and b name the same HTTP authority in
+// the Host header net/http writes: the host in raw Punycode
+// (httpguts.PunycodeHostPort), which maps nothing. A fullwidth letter
+// looks up as its ASCII one but is sent as another authority, which a
+// gateway can route elsewhere; the same fullwidth host on both hops is
+// the same authority. It is compared apart from sameOrigin, since one
+// host's lookup and Host header forms can differ.
+func sameAuthority(a, b *url.URL) bool {
+	ka, oka := hostOrigin(a, idna.Punycode)
+	kb, okb := hostOrigin(b, idna.Punycode)
 	return oka && okb && ka == kb
 }
 
@@ -543,27 +554,22 @@ func sentAuthority(r *http.Request) *url.URL {
 	return &u
 }
 
-// dialOrigin returns u's scheme, ASCII host and effective port, and false
-// if its host has no IDNA lookup form. strings.EqualFold is no substitute:
-// it matches the final and medial sigma (ς, σ), which IDNA keeps apart as
-// two DNS names.
-func dialOrigin(u *url.URL) (string, bool) {
+// hostOrigin returns u's scheme, its host in profile's ASCII form and
+// its effective port, and false if its host has no such form.
+// strings.EqualFold is no substitute: it matches the final and medial
+// sigma (ς, σ), which IDNA keeps apart as two DNS names.
+func hostOrigin(u *url.URL, profile *idna.Profile) (string, bool) {
 	scheme := strings.ToLower(u.Scheme)
-	// An IP literal is dialed as it is, in its canonical form; IDNA's
-	// lookup profile would refuse an IPv6 literal's colons. netip keeps an
+	// An IP literal is dialed and sent as it is, in its canonical form;
+	// IDNA would refuse an IPv6 literal's colons. netip keeps an
 	// IPv4-mapped IPv6 address in its own form: it is a different HTTP
 	// authority from the IPv4 address, which a proxy can route elsewhere.
 	var host string
 	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
 		host = addr.String()
 	} else {
-		h, err := idna.Lookup.ToASCII(u.Hostname())
+		h, err := profile.ToASCII(u.Hostname())
 		if err != nil || h == "" {
-			return "", false
-		}
-		// net/http's Host header form (httpguts.PunycodeHostPort).
-		sent, err := idna.Punycode.ToASCII(u.Hostname())
-		if err != nil || !strings.EqualFold(sent, h) {
 			return "", false
 		}
 		host = h
@@ -614,11 +620,49 @@ func redactURLQueries(err error) error {
 		return nil
 	}
 	msg := err.Error()
+	// net/http's *url.Error quotes its URL whole, and an opaque or hostless
+	// URL can hold a space before its query ("https:token path?sig=...", a
+	// Bearer realm's as the challenge parser keeps it), where urlQuery
+	// stops. So each URL a *url.Error in the chain names has its query cut
+	// from the message as that error formatted it, before the expression
+	// catches the forms it knows in the rest.
+	for _, ue := range urlErrors(err) {
+		if i := strings.IndexByte(ue.URL, '?'); i >= 0 {
+			msg = strings.ReplaceAll(msg, strconv.Quote(ue.URL), strconv.Quote(ue.URL[:i]+"?REDACTED"))
+		}
+	}
 	red := urlQuery.ReplaceAllString(msg, "${1}?REDACTED")
-	if red == msg {
+	if red == err.Error() {
 		return err
 	}
 	return &redactedError{msg: red, err: err}
+}
+
+// urlErrors returns each *url.Error in err's chain, through both Unwrap
+// forms.
+func urlErrors(err error) []*url.Error {
+	var out []*url.Error
+	var walk func(error)
+	walk = func(e error) {
+		for e != nil {
+			if ue, ok := e.(*url.Error); ok {
+				out = append(out, ue)
+			}
+			switch u := e.(type) {
+			case interface{ Unwrap() []error }:
+				for _, c := range u.Unwrap() {
+					walk(c)
+				}
+				return
+			case interface{ Unwrap() error }:
+				e = u.Unwrap()
+			default:
+				return
+			}
+		}
+	}
+	walk(err)
+	return out
 }
 
 type redactedError struct {

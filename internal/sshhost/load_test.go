@@ -45,6 +45,7 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/net/idna"
 )
 
 // imageStore is the Docker image store a fakeDaemon models.
@@ -1987,6 +1988,11 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 	const publicRealm = "192.0.2.1:5000"
 	// nameRealm is a token service on a DNS name, reached the same way.
 	const nameRealm = "token.example"
+	// wideHost is the Host header net/http sends for t\uff4fken.example.
+	wideHost, err := idna.Punycode.ToASCII("t\uff4fken.example")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name     string
 		registry http.HandlerFunc    // over HTTPS; nil when HTTPS connections fail
@@ -1996,6 +2002,9 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		// with its refresh token, so that the case exercises what the
 		// load does with the token service's answer.
 		tokenPost bool
+		// wideRealm: the registry's server also answers the Host header
+		// net/http sends for t\uff4fken.example (its raw Punycode).
+		wideRealm bool
 	}{
 		{name: "registry only on plain HTTP", wantErr: "plain HTTP"},
 		// go-containerregistry refuses this realm itself, before any request.
@@ -2121,6 +2130,38 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="https:token`+presigned+`",service="imagetest"`)
 			w.WriteHeader(http.StatusUnauthorized)
 		}},
+		// The same with a space in the realm before its query, which the
+		// challenge parser keeps in the quoted value and net/url in the
+		// opaque or hostless path; net/http's error quotes it whole.
+		{name: "opaque token realm with a space", wantErr: "no host", registry: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https:token path`+presigned+`",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		{name: "hostless token realm with a space", wantErr: "no host", registry: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https:/token path`+presigned+`",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		// A token service on a fullwidth host redirecting the OAuth POST to
+		// a path of its own: the same dial target and the same Host header
+		// on both hops, though that host's lookup and Host forms differ,
+		// so the body follows and the redirected POST's answer is the
+		// error.
+		{name: "token redirect within a fullwidth host", wideRealm: true, auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), tokenPost: true, wantErr: "DENIED", registry: func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/token":
+				http.Redirect(w, r, "/oauth", http.StatusTemporaryRedirect)
+			case "/oauth":
+				if r.ParseForm() != nil || r.PostForm.Get("refresh_token") == "" {
+					w.WriteHeader(http.StatusTeapot)
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"errors":[{"code":"DENIED"}]}`)
+			default:
+				w.Header().Set("WWW-Authenticate", "Bearer realm=\"https://t\uff4fken.example/token\",service=\"imagetest\"")
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}},
 		// A token service redirecting to its own name with a fullwidth
 		// letter: IDNA's lookup form is the same, so it is dialed the
 		// same, but net/http sends the raw Punycode as the Host, another
@@ -2203,7 +2244,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 					if r.Method == http.MethodPost && r.URL.Path == "/token" && r.ParseForm() == nil && r.PostForm.Get("refresh_token") != "" {
 						tokenPosts.Add(1)
 					}
-					if r.Host != host && r.Host != publicRealm && r.Host != nameRealm {
+					if r.Host != host && r.Host != publicRealm && r.Host != nameRealm && (!tc.wideRealm || r.Host != wideHost) {
 						foreign.Add(1)
 						w.WriteHeader(http.StatusNotFound)
 						return
@@ -3096,6 +3137,21 @@ func TestRedactURLQueries(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Error("the redacted error does not unwrap to its cause")
 	}
+	// A *url.Error whose opaque or hostless URL holds a space before its
+	// query, wrapped, as net/http quotes it.
+	for _, u := range []string{"https:token path?X-Amz-Signature=placeholder", "https:/token path?X-Amz-Signature=placeholder"} {
+		cause := fmt.Errorf("fetching token: %w", &url.Error{Op: "Post", URL: u, Err: errors.New("refusing a registry request whose URL has no host")})
+		got := redactURLQueries(cause)
+		if strings.Contains(got.Error(), "placeholder") {
+			t.Errorf("redactURLQueries(%q) = %q, still carries the query", cause, got)
+		}
+		if !strings.Contains(got.Error(), "?REDACTED") {
+			t.Errorf("redactURLQueries(%q) = %q, want the query marked redacted", cause, got)
+		}
+		if _, ok := errors.AsType[*url.Error](got); !ok {
+			t.Errorf("redactURLQueries(%q) does not unwrap to its *url.Error", cause)
+		}
+	}
 	// A Location net/http failed to parse, quoted in its error: a
 	// network-path reference, and a scheme in upper case.
 	for msg, want := range map[string]string{
@@ -3110,33 +3166,36 @@ func TestRedactURLQueries(t *testing.T) {
 }
 
 // TestSameOrigin checks the origin a body may follow a redirect within:
-// the host as the transport dials it, IDNA's lookup form, and the
+// the host as the transport dials it (IDNA's lookup form) and as net/http
+// sends it in the Host header (raw Punycode), compared apart, and the
 // effective port.
 func TestSameOrigin(t *testing.T) {
 	for _, tc := range []struct {
-		a, b string
-		want bool
+		a, b            string
+		dial, authority bool
 	}{
-		{"https://registry.example/token", "https://registry.example/token/", true},
-		{"https://registry.example/token", "https://REGISTRY.example/token", true},
-		{"https://registry.example/token", "https://registry.example:443/token/", true},
-		{"http://127.0.0.1/token", "http://127.0.0.1:80/token", true},
-		{"https://registry.example/token", "https://registry.example:8443/token", false},
-		{"https://[2001:db8::1]/token", "https://[2001:db8::1]/oauth/token", true},
-		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]:443/token", true},
-		{"https://[2001:db8::1]/token", "https://[2001:db8::2]/token", false},
+		{"https://registry.example/token", "https://registry.example/token/", true, true},
+		{"https://registry.example/token", "https://REGISTRY.example/token", true, true},
+		{"https://registry.example/token", "https://registry.example:443/token/", true, true},
+		{"http://127.0.0.1/token", "http://127.0.0.1:80/token", true, true},
+		{"https://registry.example/token", "https://registry.example:8443/token", false, false},
+		{"https://[2001:db8::1]/token", "https://[2001:db8::1]/oauth/token", true, true},
+		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]:443/token", true, true},
+		{"https://[2001:db8::1]/token", "https://[2001:db8::2]/token", false, false},
 		// An IPv4-mapped IPv6 address is another HTTP authority.
-		{"https://192.0.2.1/token", "https://[::ffff:192.0.2.1]/token", false},
-		{"https://registry.example/token", "http://registry.example/token", false},
+		{"https://192.0.2.1/token", "https://[::ffff:192.0.2.1]/token", false, false},
+		{"https://registry.example/token", "http://registry.example/token", false, false},
 		// strings.EqualFold matches the medial and final sigma; DNS
 		// lookups don't.
-		{"https://token\u03c3.example/token", "https://token\u03c2.example/token", false},
+		{"https://token\u03c3.example/token", "https://token\u03c2.example/token", false, false},
 		// A fullwidth letter looks up as its ASCII one, but net/http sends
 		// it as raw Punycode in the Host header: another authority.
-		{"https://token.example/token", "https://t\uff4fken.example/token", false},
-		{"https://tokens.example/token", "https://other.example/token", false},
-		// A host with no IDNA lookup form is never the same origin.
-		{"https://a\u200d.example/token", "https://a\u200d.example/token", false},
+		{"https://token.example/token", "https://t\uff4fken.example/token", true, false},
+		// The same fullwidth host on both hops is the same on both counts.
+		{"https://t\uff4fken.example/token", "https://t\uff4fken.example/oauth", true, true},
+		{"https://tokens.example/token", "https://other.example/token", false, false},
+		// A host with no IDNA lookup form is never the same dial target.
+		{"https://a\u200d.example/token", "https://a\u200d.example/token", false, true},
 	} {
 		a, err := url.Parse(tc.a)
 		if err != nil {
@@ -3146,8 +3205,11 @@ func TestSameOrigin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := sameOrigin(a, b); got != tc.want {
-			t.Errorf("sameOrigin(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
+		if got := sameOrigin(a, b); got != tc.dial {
+			t.Errorf("sameOrigin(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.dial)
+		}
+		if got := sameAuthority(a, b); got != tc.authority {
+			t.Errorf("sameAuthority(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.authority)
 		}
 	}
 }
