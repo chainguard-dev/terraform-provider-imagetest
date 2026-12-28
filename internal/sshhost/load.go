@@ -38,6 +38,7 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 )
 
@@ -524,22 +525,35 @@ func realmQuery(req *http.Request) bool {
 // A host with no lookup form is never the same origin, so a body never
 // follows a redirect whose destination can't be told apart.
 func sameOrigin(a, b *url.URL) bool {
-	ka, oka := hostOrigin(a, idna.Lookup)
-	kb, okb := hostOrigin(b, idna.Lookup)
+	ka, oka := hostOrigin(a)
+	kb, okb := hostOrigin(b)
 	return oka && okb && ka == kb
 }
 
-// sameAuthority reports whether a and b name the same HTTP authority in
-// the Host header net/http writes: the host in raw Punycode
-// (httpguts.PunycodeHostPort), which maps nothing. A fullwidth letter
-// looks up as its ASCII one but is sent as another authority, which a
-// gateway can route elsewhere; the same fullwidth host on both hops is
-// the same authority. It is compared apart from sameOrigin, since one
-// host's lookup and Host header forms can differ.
+// sameAuthority reports whether a and b carry the same scheme and the
+// same Host header, exactly as net/http writes it
+// (httpguts.PunycodeHostPort): an IP literal as spelled, a default port
+// only when the URL names it, letters in their case. A gateway can route
+// on that header as sent (an nginx map of $http_host, an Envoy virtual
+// host with its port), so [2001:db8::1] and [2001:db8:0::1], or
+// token.example and token.example:443, are other authorities though they
+// dial the same; a fullwidth letter, which looks up as its ASCII one, is
+// sent as raw Punycode, another authority too. It is compared apart from
+// sameOrigin, which checks the dial target.
 func sameAuthority(a, b *url.URL) bool {
-	ka, oka := hostOrigin(a, idna.Punycode)
-	kb, okb := hostOrigin(b, idna.Punycode)
-	return oka && okb && ka == kb
+	ha, oka := hostHeader(a)
+	hb, okb := hostHeader(b)
+	return oka && okb && strings.EqualFold(a.Scheme, b.Scheme) && ha == hb
+}
+
+// hostHeader returns the Host header net/http writes for u, and false if
+// u has no host or net/http can't write one.
+func hostHeader(u *url.URL) (string, bool) {
+	if u.Host == "" {
+		return "", false
+	}
+	h, err := httpguts.PunycodeHostPort(u.Host)
+	return h, err == nil
 }
 
 // sentAuthority returns r's URL with the authority net/http sends in its
@@ -554,21 +568,22 @@ func sentAuthority(r *http.Request) *url.URL {
 	return &u
 }
 
-// hostOrigin returns u's scheme, its host in profile's ASCII form and
-// its effective port, and false if its host has no such form.
+// hostOrigin returns the target the transport dials for u: its scheme,
+// its host in IDNA's lookup form and its effective port, and false if
+// its host has no lookup form.
 // strings.EqualFold is no substitute: it matches the final and medial
 // sigma (ς, σ), which IDNA keeps apart as two DNS names.
-func hostOrigin(u *url.URL, profile *idna.Profile) (string, bool) {
+func hostOrigin(u *url.URL) (string, bool) {
 	scheme := strings.ToLower(u.Scheme)
-	// An IP literal is dialed and sent as it is, in its canonical form;
-	// IDNA would refuse an IPv6 literal's colons. netip keeps an
-	// IPv4-mapped IPv6 address in its own form: it is a different HTTP
-	// authority from the IPv4 address, which a proxy can route elsewhere.
+	// An IP literal is dialed in its canonical form; IDNA would refuse an
+	// IPv6 literal's colons. netip keeps an IPv4-mapped IPv6 address in
+	// its own form, apart from the IPv4 address: a proxy can route the two
+	// elsewhere.
 	var host string
 	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
 		host = addr.String()
 	} else {
-		h, err := profile.ToASCII(u.Hostname())
+		h, err := idna.Lookup.ToASCII(u.Hostname())
 		if err != nil || h == "" {
 			return "", false
 		}
@@ -607,6 +622,13 @@ func isFollowedRedirect(code int) bool {
 // ("//host/path?query") or a path-absolute one ("/token?query").
 var urlQuery = regexp.MustCompile(`(?i)((?:https?:|/)[^\s"?]*)\?[^\s"]*`)
 
+// quotedURLQuery matches the query of a URL in a Go-quoted string (%q,
+// strconv.Quote), up to the closing quote, so a space or other character
+// in the query doesn't end it early: net/http quotes a redirect's raw
+// Location, and go-containerregistry quotes the URL it resolved from it,
+// which differs from that Location.
+var quotedURLQuery = regexp.MustCompile(`(?i)"((?:https?:|/)(?:[^"\\?]|\\.)*)\?(?:[^"\\]|\\.)*"`)
+
 // redactURLQueries returns err with the query of each URL in its message
 // replaced by "?REDACTED", and nil for nil. A registry can redirect a blob
 // read to a presigned URL (an S3-compatible store's, say) whose query
@@ -631,6 +653,7 @@ func redactURLQueries(err error) error {
 			msg = strings.ReplaceAll(msg, strconv.Quote(ue.URL), strconv.Quote(ue.URL[:i]+"?REDACTED"))
 		}
 	}
+	msg = quotedURLQuery.ReplaceAllString(msg, `"${1}?REDACTED"`)
 	red := urlQuery.ReplaceAllString(msg, "${1}?REDACTED")
 	if red == err.Error() {
 		return err
@@ -673,10 +696,6 @@ type redactedError struct {
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// guardOrigin names u in registryGuard's errors by its scheme and host
-// only. A refused request can be a redirect to a presigned blob URL, whose
-// query carries a signature that URL.Redacted keeps, and net/http and
-// go-containerregistry put the guard's error, unredacted, into the error
 // redirectTarget names a redirect's destination for an error: its scheme,
 // and plain HTTP's origin, but never its path or query.
 func redirectTarget(u *url.URL) string {
@@ -686,6 +705,10 @@ func redirectTarget(u *url.URL) string {
 	return fmt.Sprintf("a %q URL", strings.ToLower(u.Scheme))
 }
 
+// guardOrigin names u in registryGuard's errors by its scheme and host
+// only. A refused request can be a redirect to a presigned blob URL, whose
+// query carries a signature that URL.Redacted keeps, and net/http and
+// go-containerregistry put the guard's error, unredacted, into the error
 // the load returns and Terraform shows.
 func guardOrigin(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()

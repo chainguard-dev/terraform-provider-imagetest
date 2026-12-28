@@ -1988,6 +1988,9 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 	const publicRealm = "192.0.2.1:5000"
 	// nameRealm is a token service on a DNS name, reached the same way.
 	const nameRealm = "token.example"
+	// v6Realm is a token service on a public IPv6 address (documentation
+	// range), reached the same way, as net/http sends its Host header.
+	const v6Realm = "[2001:db8::1]"
 	// wideHost is the Host header net/http sends for t\uff4fken.example.
 	wideHost, err := idna.Punycode.ToASCII("t\uff4fken.example")
 	if err != nil {
@@ -2141,6 +2144,51 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="https:/token path`+presigned+`",service="imagetest"`)
 			w.WriteHeader(http.StatusUnauthorized)
 		}},
+		// A token service on an IPv6 address redirecting the OAuth POST to
+		// another spelling of that address: the same dial target, but
+		// net/http sends the literal as spelled in the Host header, another
+		// authority a gateway can route elsewhere, so the second spelling
+		// receives nothing. The address is public (documentation range) so
+		// that go-containerregistry's realm check lets it through.
+		{name: "token redirect to another spelling of its IPv6 address", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), wantErr: "to another origin", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == v6Realm {
+				http.Redirect(w, r, "https://[2001:db8:0::1]/oauth", http.StatusTemporaryRedirect)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+v6Realm+`/token",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		// The same with an explicit default port: net/http sends
+		// token.example:443 as the Host, which a gateway (Envoy, by
+		// default) matches apart from token.example.
+		{name: "token redirect to its host with an explicit default port", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), wantErr: "to another origin", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == nameRealm {
+				http.Redirect(w, r, "https://"+nameRealm+":443/oauth", http.StatusTemporaryRedirect)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+nameRealm+`/token",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		// A token service redirecting to a private or loopback address with
+		// a network-path Location whose query holds a space: net/http quotes
+		// the raw Location, and go-containerregistry's refusal quotes the
+		// https URL it resolved, which differs; neither may keep the query.
+		{name: "token redirect to a private address with a spaced query", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Header().Set("Location", "//192.168.1.2/token?hint=two words&X-Amz-Signature=placeholder")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		{name: "token redirect to loopback with a spaced query", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				w.Header().Set("Location", "//127.0.0.1/token?note=hello world&X-Amz-Signature=placeholder")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			bearer(w, "/token")
+		}},
 		// A token service on a fullwidth host redirecting the OAuth POST to
 		// a path of its own: the same dial target and the same Host header
 		// on both hops, though that host's lookup and Host forms differ,
@@ -2244,7 +2292,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 					if r.Method == http.MethodPost && r.URL.Path == "/token" && r.ParseForm() == nil && r.PostForm.Get("refresh_token") != "" {
 						tokenPosts.Add(1)
 					}
-					if r.Host != host && r.Host != publicRealm && r.Host != nameRealm && (!tc.wideRealm || r.Host != wideHost) {
+					if r.Host != host && r.Host != publicRealm && r.Host != nameRealm && r.Host != v6Realm && (!tc.wideRealm || r.Host != wideHost) {
 						foreign.Add(1)
 						w.WriteHeader(http.StatusNotFound)
 						return
@@ -3158,6 +3206,11 @@ func TestRedactURLQueries(t *testing.T) {
 		`failed to parse Location header "//blobs.example.com/a%zz?X-Amz-Signature=placeholder": invalid URL escape "%zz"`: `failed to parse Location header "//blobs.example.com/a%zz?REDACTED": invalid URL escape "%zz"`,
 		`Get "HTTPS://blobs.example.com/b?X-Amz-Signature=placeholder": EOF`:                                               `Get "HTTPS://blobs.example.com/b?REDACTED": EOF`,
 		`Post "https:token?X-Amz-Signature=placeholder": refusing`:                                                         `Post "https:token?REDACTED": refusing`,
+		// go-containerregistry quotes the URL it resolved from a Location,
+		// whose query can hold a space or an escaped quote: cut to the
+		// closing quote.
+		`refusing token-server redirect to "https://127.0.0.1/token?note=hello world&X-Amz-Signature=placeholder": private`: `refusing token-server redirect to "https://127.0.0.1/token?REDACTED": private`,
+		`Get "//192.168.1.2/token?hint=a \"b\" c&X-Amz-Signature=placeholder": refused`:                                     `Get "//192.168.1.2/token?REDACTED": refused`,
 	} {
 		if got := redactURLQueries(errors.New(msg)).Error(); got != want {
 			t.Errorf("redactURLQueries(%q) = %q, want %q", msg, got, want)
@@ -3166,21 +3219,25 @@ func TestRedactURLQueries(t *testing.T) {
 }
 
 // TestSameOrigin checks the origin a body may follow a redirect within:
-// the host as the transport dials it (IDNA's lookup form) and as net/http
-// sends it in the Host header (raw Punycode), compared apart, and the
-// effective port.
+// the host and effective port as the transport dials them (IDNA's lookup
+// form, a canonical IP), and the Host header exactly as net/http sends it
+// (raw Punycode, the URL's own spelling and port), compared apart.
 func TestSameOrigin(t *testing.T) {
 	for _, tc := range []struct {
 		a, b            string
 		dial, authority bool
 	}{
 		{"https://registry.example/token", "https://registry.example/token/", true, true},
-		{"https://registry.example/token", "https://REGISTRY.example/token", true, true},
-		{"https://registry.example/token", "https://registry.example:443/token/", true, true},
-		{"http://127.0.0.1/token", "http://127.0.0.1:80/token", true, true},
+		// The Host header is compared as sent: letter case, an explicit
+		// default port and an IP literal's spelling all count.
+		{"https://registry.example/token", "https://REGISTRY.example/token", true, false},
+		{"https://registry.example/token", "https://registry.example:443/token/", true, false},
+		{"https://registry.example:443/token", "https://registry.example:443/oauth", true, true},
+		{"http://127.0.0.1/token", "http://127.0.0.1:80/token", true, false},
 		{"https://registry.example/token", "https://registry.example:8443/token", false, false},
 		{"https://[2001:db8::1]/token", "https://[2001:db8::1]/oauth/token", true, true},
-		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]:443/token", true, true},
+		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]/oauth", true, false},
+		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]:443/token", true, false},
 		{"https://[2001:db8::1]/token", "https://[2001:db8::2]/token", false, false},
 		// An IPv4-mapped IPv6 address is another HTTP authority.
 		{"https://192.0.2.1/token", "https://[::ffff:192.0.2.1]/token", false, false},
