@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -84,7 +86,14 @@ func (h *Host) containerImage(ref name.Reference) string {
 // the image's config or manifest digest, nothing is sent. Otherwise the
 // image goes over as a docker save archive (see writeArchive), streamed as
 // it is read, and the bytes sent and the time taken are logged.
+//
+// Its error, as logged and as returned, names each request URL without its
+// query (see redactURLQueries).
 func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, reg Registry) error {
+	return redactURLQueries(loadImageOnce(ctx, cli, ref, reg))
+}
+
+func loadImageOnce(ctx context.Context, cli *client.Client, ref name.Reference, reg Registry) error {
 	log := clog.FromContext(ctx)
 
 	platform, err := daemonPlatform(ctx, cli)
@@ -136,7 +145,7 @@ func loadImage(ctx context.Context, cli *client.Client, ref name.Reference, reg 
 	sent, err := streamLoad(ctx, cli, tag, img, cancelReads)
 	elapsed := time.Since(start)
 	if err != nil {
-		log.Warn("image load failed", "image", ref.String(), "bytes", sent, "duration", elapsed.String(), "error", err)
+		log.Warn("image load failed", "image", ref.String(), "bytes", sent, "duration", elapsed.String(), "error", redactURLQueries(err))
 		return err
 	}
 
@@ -223,7 +232,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
-		return refuse(fmt.Errorf("refusing %s over plain HTTP: a load reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", req.URL.Redacted()))
+		return refuse(fmt.Errorf("refusing %s over plain HTTP: a load reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", guardOrigin(req.URL)))
 	}
 	// net/http sets Response on each redirect's request to the response that
 	// redirected it, whose Request is the hop before.
@@ -232,9 +241,50 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		hops++
 	}
 	if hops >= maxRedirects {
-		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", req.URL.Redacted(), maxRedirects))
+		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", guardOrigin(req.URL), maxRedirects))
 	}
 	return g.inner.RoundTrip(req)
+}
+
+// urlQuery matches the query of a URL in an error message, up to the
+// quote, space or end that closes the URL.
+var urlQuery = regexp.MustCompile(`(https?://[^\s"?]*)\?[^\s"]*`)
+
+// redactURLQueries returns err with the query of each URL in its message
+// replaced by "?REDACTED", and nil for nil. A registry can redirect a blob
+// read to a presigned URL (an S3-compatible store's, say) whose query
+// carries a signature, and net/http's *url.Error quotes the whole URL; so
+// does go-containerregistry for a manifest read, which it redacts only in
+// part. Every fmt.Errorf wrap fixes its message when it is made, so the
+// message is redacted here, once, at the end of the chain. The result
+// unwraps to err, so errors.Is and errors.As see the chain as before.
+func redactURLQueries(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	red := urlQuery.ReplaceAllString(msg, "${1}?REDACTED")
+	if red == msg {
+		return err
+	}
+	return &redactedError{msg: red, err: err}
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// guardOrigin names u in registryGuard's errors by its scheme and host
+// only. A refused request can be a redirect to a presigned blob URL, whose
+// query carries a signature that URL.Redacted keeps, and net/http and
+// go-containerregistry put the guard's error, unredacted, into the error
+// the load returns and Terraform shows.
+func guardOrigin(u *url.URL) string {
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 // isLoopback reports whether host is localhost or a loopback address.

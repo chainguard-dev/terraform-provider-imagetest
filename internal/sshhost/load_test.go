@@ -1652,6 +1652,10 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return true
 	}
+	// presigned is a placeholder credential in the query of each redirect,
+	// as an S3-compatible blob store's presigned URL carries one. A refused
+	// redirect's error must not repeat it.
+	const presigned = "?X-Amz-Credential=placeholder&X-Amz-Signature=placeholder-signature"
 	for _, tc := range []struct {
 		name     string
 		registry http.HandlerFunc // over HTTPS; nil when HTTPS connections fail
@@ -1670,13 +1674,13 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			if requireBasic(w, r) || r.URL.Path == "/v2/" {
 				return
 			}
-			http.Redirect(w, r, "http://blobs.example.com"+r.URL.Path, http.StatusTemporaryRedirect)
+			http.Redirect(w, r, "http://blobs.example.com"+r.URL.Path+presigned, http.StatusTemporaryRedirect)
 		}},
 		{name: "redirect loop", wantErr: fmt.Sprintf("stopped after %d redirects", maxRedirects), registry: func(w http.ResponseWriter, r *http.Request) {
 			if requireBasic(w, r) || r.URL.Path == "/v2/" {
 				return
 			}
-			http.Redirect(w, r, "https://"+host+r.URL.Path, http.StatusTemporaryRedirect)
+			http.Redirect(w, r, "https://"+host+r.URL.Path+presigned, http.StatusTemporaryRedirect)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1734,6 +1738,9 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			err = loadImage(t.Context(), cli, ref, Registry{Keychain: kc})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), "placeholder") {
+				t.Errorf("loadImage() = %v, want no presigned query credential in the error", err)
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -2247,5 +2254,26 @@ func TestRunCleanup(t *testing.T) {
 				t.Fatal("runCleanup() still running 10s in, past its 500ms bound")
 			}
 		})
+	}
+}
+
+// TestRedactURLQueries checks that a load's error keeps each URL's scheme,
+// host and path but not its query, and still unwraps to its cause.
+func TestRedactURLQueries(t *testing.T) {
+	if redactURLQueries(nil) != nil {
+		t.Error("redactURLQueries(nil) != nil")
+	}
+	plain := errors.New("no URL here")
+	if got := redactURLQueries(plain); got != plain {
+		t.Errorf("redactURLQueries(%v) = %v, want the same error", plain, got)
+	}
+	cause := &url.Error{Op: "Get", URL: "https://blobs.example.com/b/sha256:abc?X-Amz-Signature=placeholder&X-Amz-Credential=placeholder", Err: context.DeadlineExceeded}
+	err := redactURLQueries(fmt.Errorf("reading layer: %w", cause))
+	const want = `reading layer: Get "https://blobs.example.com/b/sha256:abc?REDACTED": context deadline exceeded`
+	if err.Error() != want {
+		t.Errorf("redactURLQueries() = %q, want %q", err, want)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("the redacted error does not unwrap to its cause")
 	}
 }
