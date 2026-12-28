@@ -65,7 +65,9 @@
 //     platform, then of those listed with none, whose own config is for it
 //     too, skipping artifacts whose config is not an image config. Its
 //     config and layers must have SHA-256 digests, the only ones Docker's
-//     load resolves; any other is refused before anything is sent. No
+//     load resolves; any other is refused before anything is sent, as is
+//     a manifest whose descriptors list download URLs, which may carry
+//     signed storage tokens the containerd store would keep on the host. No
 //     credential reaches the host. An image whose config or manifest
 //     digest the daemon already has under its loaded name is not sent
 //     again, and each load logs its bytes and time. A by-digest image is

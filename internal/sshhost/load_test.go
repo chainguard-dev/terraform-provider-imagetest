@@ -1595,6 +1595,106 @@ func TestLoadImageRawPreflight(t *testing.T) {
 	}
 }
 
+// TestLoadImageDescriptorURLs loads images whose manifest descriptors list
+// download URLs. A descriptor URL can carry a signed storage token, and the
+// archive would send the manifest whole to the host, where the containerd
+// store keeps it, so an image with any is refused before anything is sent,
+// and the error names the descriptor but not the URL. A null or empty urls
+// member carries nothing, so that image loads.
+func TestLoadImageDescriptorURLs(t *testing.T) {
+	const token = "sig=PLACEHOLDERSASTOKEN"
+	signedURL := `["https://example.blob.core.windows.net/private/blob?sv=2024-01-01&sr=c&` + token + `"]`
+	// setURLs sets the urls member of the descriptor at path (config,
+	// layers.N or subject) in the manifest to value.
+	setURLs := func(t *testing.T, path, value string) func([]byte) []byte {
+		return func(b []byte) []byte {
+			t.Helper()
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			desc := func(raw json.RawMessage) json.RawMessage {
+				var d map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &d); err != nil {
+					t.Fatal(err)
+				}
+				d["urls"] = json.RawMessage(value)
+				out, err := json.Marshal(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			switch {
+			case path == "config":
+				m["config"] = desc(m["config"])
+			case path == "subject":
+				// Any descriptor will do: the check reads only its urls.
+				m["subject"] = desc(m["config"])
+			case strings.HasPrefix(path, "layers."):
+				var layers []json.RawMessage
+				if err := json.Unmarshal(m["layers"], &layers); err != nil {
+					t.Fatal(err)
+				}
+				i, err := strconv.Atoi(strings.TrimPrefix(path, "layers."))
+				if err != nil {
+					t.Fatal(err)
+				}
+				layers[i] = desc(layers[i])
+				out, err := json.Marshal(layers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m["layers"] = out
+			default:
+				t.Fatalf("unknown descriptor path %q", path)
+			}
+			out, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+	}
+	for _, tc := range []struct {
+		name, path, urls, wantErr string
+	}{
+		{name: "signed URL on a layer", path: "layers.1", urls: signedURL, wantErr: "layer 1 descriptor lists download URLs"},
+		{name: "signed URL on the config", path: "config", urls: signedURL, wantErr: "config descriptor lists download URLs"},
+		{name: "signed URL on the subject", path: "subject", urls: signedURL, wantErr: "subject descriptor lists download URLs"},
+		{name: "null urls member", path: "layers.0", urls: `null`},
+		{name: "empty urls member", path: "layers.0", urls: `[]`},
+	} {
+		for _, store := range stores {
+			t.Run(tc.name+"/"+string(store), func(t *testing.T) {
+				ref := pushContentTypeImage(t, linuxAMD64, types.OCIManifestSchema1, setURLs(t, tc.path, tc.urls))
+				d := &fakeDaemon{arch: "amd64", store: store}
+				cli := fakeDaemonClient(t, d)
+
+				err := loadImage(t.Context(), cli, ref, Registry{})
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("loadImage() = %v", err)
+					}
+					if d.loadRequests != 1 {
+						t.Errorf("load requests = %d, want 1", d.loadRequests)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "can't be loaded over ssh") {
+					t.Fatalf("loadImage() = %v, want an error with %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "example") {
+					t.Errorf("loadImage() error %q carries the URL", err)
+				}
+				if d.loadRequests != 0 {
+					t.Errorf("load requests = %d, want 0: no load starts for an image whose manifest carries download URLs", d.loadRequests)
+				}
+			})
+		}
+	}
+}
+
 // paramContentType is an OCI image manifest's media type with a parameter,
 // as a registry may send it as the manifest's Content-Type.
 const paramContentType = types.OCIManifestSchema1 + "; charset=utf-8"
@@ -1995,6 +2095,87 @@ func TestLoadImageRedirectedBlobReferer(t *testing.T) {
 		if strings.Contains(h, signature) || strings.Contains(h, "placeholder") {
 			t.Errorf("the final host received %q, want no presigned query in its headers", h)
 		}
+	}
+}
+
+// TestLoadImageSignedBlobURL loads an image whose registry redirects a
+// layer read to a presigned URL that serves the layer's bytes with HTTP
+// 200 itself, as an ordinary signed pull does. registryGuard withholds
+// the bodies of failed redirected requests with a query; this checks it
+// passes a successful one on, so the image loads into each store.
+func TestLoadImageSignedBlobURL(t *testing.T) {
+	img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := layers[0].Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := layers[0].Compressed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, store := range stores {
+		t.Run(string(store), func(t *testing.T) {
+			// signed serves the layer at its presigned URL, with HTTP 200,
+			// and counts the reads that carried the signature.
+			var signedReads atomic.Int32
+			signed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("X-Amz-Signature") == "" {
+					http.Error(w, "unsigned", http.StatusForbidden)
+					return
+				}
+				signedReads.Add(1)
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(blob)
+			}))
+			t.Cleanup(signed.Close)
+
+			reg := registry.New()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()) {
+					http.Redirect(w, r, signed.URL+"/bucket/"+layer.Hex+"?X-Amz-Credential=placeholder&X-Amz-Signature=placeholder-signature", http.StatusTemporaryRedirect)
+					return
+				}
+				reg.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/signed-image")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remote.Write(repo.Tag("latest"), img); err != nil {
+				t.Fatal(err)
+			}
+
+			orig := registryTransport
+			t.Cleanup(func() { registryTransport = orig })
+			registryTransport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own servers
+
+			d := &fakeDaemon{arch: "amd64", store: store}
+			ref := repo.Tag("latest")
+			if err := loadImage(t.Context(), fakeDaemonClient(t, d), ref, Registry{}); err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
+			if n := signedReads.Load(); n == 0 {
+				t.Fatal("the presigned URL was never read: the layer did not come from the redirect")
+			}
+			if d.loadRequests != 1 {
+				t.Errorf("load requests = %d, want 1", d.loadRequests)
+			}
+			if _, ok := d.lookup(LoadedName(ref).String()); !ok {
+				t.Errorf("the daemon has no image %s", LoadedName(ref))
+			}
+		})
 	}
 }
 

@@ -617,6 +617,15 @@ func isRunnable(img ggcrv1.Image) error {
 //     them: the read goes by the registry's Content-Type. Like containerd,
 //     this decodes the members as json.RawMessage and string, so a key
 //     matches whatever its case, and a null value counts as present.
+//
+// It also refuses a manifest whose config, layer or subject descriptor
+// lists download URLs (an OCI descriptor's urls member), null or empty
+// excepted. Such a URL can carry a signed storage token, such as a
+// container-scoped SAS token, and the archive sends the manifest whole,
+// which the containerd store keeps on the host, where code running there
+// could read it and use the token while it is valid. The error names the
+// descriptor, never the URL. Such an image must be republished without
+// the URLs, or pulled by the daemon.
 func checkManifest(img ggcrv1.Image) error {
 	raw, err := img.RawManifest()
 	if err != nil {
@@ -626,6 +635,9 @@ func checkManifest(img ggcrv1.Image) error {
 		MediaType string          `json:"mediaType,omitempty"`
 		Manifests json.RawMessage `json:"manifests,omitempty"`
 		FSLayers  json.RawMessage `json:"fsLayers,omitempty"`
+		Config    *urlsMember     `json:"config,omitempty"`
+		Layers    []*urlsMember   `json:"layers,omitempty"`
+		Subject   *urlsMember     `json:"subject,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("its manifest is not a single JSON document, which Docker's image load requires: %w", err)
@@ -640,7 +652,36 @@ func checkManifest(img ggcrv1.Image) error {
 	case types.OCIImageIndex, types.DockerManifestList:
 		return fmt.Errorf("its manifest's mediaType member is %q, an index type, which the containerd image store refuses", mt)
 	}
+	const republish = "lists download URLs (urls), which may carry signed storage tokens and would be copied to the host with the manifest; republish the image without them, or have the daemon pull it"
+	if doc.Config.hasURLs() {
+		return errors.New("its manifest's config descriptor " + republish)
+	}
+	for i, l := range doc.Layers {
+		if l.hasURLs() {
+			return fmt.Errorf("its manifest's layer %d descriptor %s", i, republish)
+		}
+	}
+	if doc.Subject.hasURLs() {
+		return errors.New("its manifest's subject descriptor " + republish)
+	}
 	return nil
+}
+
+// urlsMember is the urls member of an OCI descriptor, decoded raw so that
+// any value but null or an empty array counts, whatever its type.
+type urlsMember struct {
+	URLs json.RawMessage `json:"urls,omitempty"`
+}
+
+func (d *urlsMember) hasURLs() bool {
+	if d == nil || len(d.URLs) == 0 {
+		return false
+	}
+	var v []json.RawMessage
+	if err := json.Unmarshal(d.URLs, &v); err == nil && len(v) == 0 {
+		return false // null or []
+	}
+	return true
 }
 
 // checkConfig returns nil if img's config is one JSON document, with
