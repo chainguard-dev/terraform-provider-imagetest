@@ -3540,6 +3540,67 @@ func TestPullImageBearerRedirectAuthority(t *testing.T) {
 	}
 }
 
+// TestPullImagePingRedirect has a credentialed registry redirect its /v2/
+// discovery to another authority whose challenge names its own token
+// service, and checks that the pull is refused before that authority, or
+// its token service, receives anything, so the registry's credential
+// never reaches them.
+func TestPullImagePingRedirect(t *testing.T) {
+	const regHost, otherHost = "registry.example", "other.example"
+	for _, target := range []string{"https://" + otherHost + "/v2/", "https://" + regHost + ":443/v2/"} {
+		t.Run(target, func(t *testing.T) {
+			var redirected, exchanged atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/token":
+					exchanged.Add(1)
+					_, _ = io.WriteString(w, `{"token":"placeholder-other-token"}`)
+				case r.Host != regHost:
+					redirected.Add(1)
+					w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+otherHost+`/token",service="other"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				case r.URL.Path == "/v2/":
+					http.Redirect(w, r, target, http.StatusFound)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			orig := registryTransport
+			t.Cleanup(func() { registryTransport = orig })
+			registryTransport = &http.Transport{
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, errors.New("this registry serves no plain HTTP")
+				},
+				DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own server
+					return d.DialContext(ctx, network, srv.Listener.Addr().String())
+				},
+			}
+			ref, err := name.ParseReference(regHost + "/imagetest/image:latest")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &fakeDaemon{arch: "amd64", store: classicStore}
+			var logs bytes.Buffer
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = clog.WithLogger(ctx, clog.New(cancelOnWarn{Handler: slog.NewTextHandler(&logs, nil), cancel: cancel}))
+			h := &Host{LoadImagesOverSSH: true, Registry: Registry{Keychain: registryKeychain{registry: regHost, auth: &authn.Basic{Username: "user", Password: "secret"}}}}
+			err = h.pullImage(ctx, fakeDaemonClient(t, d), ref)
+			if err == nil || !strings.Contains(err.Error(), "discovery is not followed to another authority") {
+				t.Fatalf("pullImage() = %v, want the discovery redirect refused", err)
+			}
+			if n, x := redirected.Load(), exchanged.Load(); n != 0 || x != 0 {
+				t.Errorf("the redirect target received %d requests and its token service %d, want none", n, x)
+			}
+			if d.loadRequests != 0 {
+				t.Errorf("load requests = %d, want 0", d.loadRequests)
+			}
+		})
+	}
+}
+
 // TestLoadImageNestedIndexLimits serves an image under a chain of
 // indexes, each listing the next with no platform, and checks that a load
 // follows a chain up to maxIndexDepth, and refuses one deeper, or one past

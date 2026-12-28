@@ -505,6 +505,18 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		!g.crossHost.granted(req) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would send the registry's Authorization header to another authority", guardOrigin(first.URL), guardOrigin(req.URL)))
 	}
+	// go-containerregistry's discovery ping (GET /v2/) follows redirects,
+	// and the client answers the last response's challenge with the
+	// keychain's credential for the registry it pinged: a Basic credential
+	// or an OAuth refresh token, sent to whatever realm that challenge
+	// names, in a new request chain the check above can't relate to the
+	// redirect. So a ping is followed only within the origin and Host
+	// authority it was sent to, and a challenge is taken only from the
+	// registry itself.
+	if first := firstRequest(req); first != req && isPingRequest(first) &&
+		(!sameOrigin(first.URL, req.URL) || !sameAuthority(sentAuthority(first), sentAuthority(req))) {
+		return refuse(fmt.Errorf("refusing the redirect from %s to %s: a registry's /v2/ discovery is not followed to another authority, whose challenge would be answered with the registry's credential", guardOrigin(first.URL), guardOrigin(req.URL)))
+	}
 	// net/http sets Referer on each redirect's request to the URL before
 	// it, query and all, unless that one was HTTPS and this one is not. A
 	// presigned blob URL that redirects on to another host would hand that
@@ -704,6 +716,12 @@ func replaceBody(resp *http.Response, body, contentType string) {
 	resp.Header.Del("Content-Length")
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Set("Content-Type", contentType)
+}
+
+// isPingRequest reports whether req is go-containerregistry's registry
+// discovery (transport.Ping): a GET of /v2/ with no query.
+func isPingRequest(req *http.Request) bool {
+	return req.Method == http.MethodGet && req.URL.Path == "/v2/" && req.URL.RawQuery == ""
 }
 
 // isTokenRequest reports whether req, or the request a redirect chain
