@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,11 +78,13 @@ func newProviderStore(repo name.Repository, kc authn.Keychain) (*ProviderStore, 
 		return nil, fmt.Errorf("failed to get entrypoint layers: %w", err)
 	}
 
+	// ropts is clipped, so a resource appending its own option gets a copy
+	// instead of writing into the array every resource shares.
 	return &ProviderStore{
 		excludeTests:     make(map[string]string),
 		includeTests:     make(map[string]string),
 		repo:             repo,
-		ropts:            ropts,
+		ropts:            slices.Clip(ropts),
 		keychain:         kc,
 		entrypointLayers: el,
 	}, nil

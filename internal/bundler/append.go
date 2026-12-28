@@ -3,6 +3,7 @@ package bundler
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -17,7 +18,10 @@ type MutateOpts struct {
 }
 
 func Mutate(ctx context.Context, base name.Reference, target name.Repository, opts MutateOpts) (name.Reference, error) {
-	ropts := append(opts.RemoteOptions, remote.WithContext(ctx))
+	// A fresh slice: opts.RemoteOptions is the provider's, shared by every
+	// resource it configures, and appending to it in place could overwrite
+	// another bundle's context in spare capacity.
+	ropts := append(slices.Clip(opts.RemoteOptions), remote.WithContext(ctx))
 
 	desc, err := remote.Get(base, ropts...)
 	if err != nil {
