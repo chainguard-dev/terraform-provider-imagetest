@@ -163,17 +163,18 @@ func TestLoopbackOnly(t *testing.T) {
 // hop receives no Referer, which would carry the signed URL's query.
 func TestNoReferer(t *testing.T) {
 	var requests, withReferer atomic.Int32
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Relative Locations: the handler reads nothing the test sets after the
+	// server starts.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if r.Header.Get("Referer") != "" {
 			withReferer.Add(1)
 		}
 		switch r.URL.Path {
 		case "/blob":
-			http.Redirect(w, r, srv.URL+"/signed?X-Amz-Signature=placeholder", http.StatusTemporaryRedirect)
+			http.Redirect(w, r, "/signed?X-Amz-Signature=placeholder", http.StatusTemporaryRedirect)
 		case "/signed":
-			http.Redirect(w, r, srv.URL+"/final", http.StatusTemporaryRedirect)
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
 		}
 	}))
 	t.Cleanup(srv.Close)
