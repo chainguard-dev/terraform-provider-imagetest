@@ -318,7 +318,11 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// didn't put there (see realmQuery): a Bearer challenge's realm can
 	// bring a query of its own, a signed one say, which the token
 	// service's error body can repeat in the same path-only form.
-	if isTokenRequest(req) && !isFollowedRedirect(resp.StatusCode) {
+	// Every token exchange response, a redirect's included: net/http hands
+	// a 3xx it doesn't follow (no Location) to the registry client, which
+	// quotes its body, and a followed one's body is discarded anyway.
+	// replaceBody keeps the status and headers, Location included.
+	if isTokenRequest(req) {
 		return tokenResponse(req, resp)
 	}
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
@@ -488,9 +492,17 @@ func sameOrigin(a, b *url.URL) bool {
 // two DNS names.
 func dialOrigin(u *url.URL) (string, bool) {
 	scheme := strings.ToLower(u.Scheme)
-	host, err := idna.Lookup.ToASCII(u.Hostname())
-	if err != nil || host == "" {
-		return "", false
+	// An IP literal is dialed as it is, in its canonical form; IDNA's
+	// lookup profile would refuse an IPv6 literal's colons.
+	var host string
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		host = ip.String()
+	} else {
+		h, err := idna.Lookup.ToASCII(u.Hostname())
+		if err != nil || h == "" {
+			return "", false
+		}
+		host = h
 	}
 	port := u.Port()
 	if port == "" {

@@ -2043,6 +2043,17 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
+		// A redirect status without a Location, which net/http returns as
+		// it is, its body echoing the refresh token.
+		{name: "token 307 without a Location echoing the refresh token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				_ = r.ParseForm()
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				_, _ = fmt.Fprintf(w, "rejected %s", r.PostForm.Get("refresh_token"))
+				return
+			}
+			bearer(w, "/token")
+		}},
 		// A token service's 200 without a token, but with a refresh token,
 		// which go-containerregistry would quote whole in its error.
 		{name: "OAuth token response without a token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
@@ -2995,6 +3006,9 @@ func TestSameOrigin(t *testing.T) {
 		{"https://registry.example/token", "https://registry.example:443/token/", true},
 		{"http://127.0.0.1/token", "http://127.0.0.1:80/token", true},
 		{"https://registry.example/token", "https://registry.example:8443/token", false},
+		{"https://[2001:db8::1]/token", "https://[2001:db8::1]/oauth/token", true},
+		{"https://[2001:db8::1]/token", "https://[2001:db8:0::1]:443/token", true},
+		{"https://[2001:db8::1]/token", "https://[2001:db8::2]/token", false},
 		{"https://registry.example/token", "http://registry.example/token", false},
 		// strings.EqualFold matches the medial and final sigma; DNS
 		// lookups don't.
