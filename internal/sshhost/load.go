@@ -36,6 +36,7 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/net/idna"
 )
 
 // loadedTagPrefix starts the tag a by-digest image is loaded under. A
@@ -230,7 +231,9 @@ const maxRedirects = 10
 // It also sends no request's Referer, and withholds the body of a non-200
 // response to a request whose query the registry client didn't set alone,
 // as RoundTrip describes: either could carry a presigned or signed URL's
-// signature.
+// signature. A token exchange's response keeps its body only when it is
+// 200 OK with a token (tokenResponse); an error keeps only its codes, since
+// a token service's body can repeat the refresh token it was sent.
 type registryGuard struct{ inner http.RoundTripper }
 
 func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -315,20 +318,135 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// didn't put there (see realmQuery): a Bearer challenge's realm can
 	// bring a query of its own, a signed one say, which the token
 	// service's error body can repeat in the same path-only form.
+	if isTokenRequest(req) && !isFollowedRedirect(resp.StatusCode) {
+		return tokenResponse(req, resp)
+	}
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
-		_ = resp.Body.Close()
-		resp.Body = io.NopCloser(strings.NewReader(withheldBody))
-		resp.ContentLength = int64(len(withheldBody))
-		h := resp.Header.Clone()
-		if h == nil {
-			h = http.Header{}
-		}
-		resp.Header = h
-		resp.Header.Del("Content-Length")
-		resp.Header.Del("Content-Encoding")
-		resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
+		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
 	}
 	return resp, nil
+}
+
+// replaceBody closes resp's body and gives it body in its place, with a
+// copy of its headers that describes it.
+func replaceBody(resp *http.Response, body, contentType string) {
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(strings.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	h := resp.Header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	resp.Header = h
+	resp.Header.Del("Content-Length")
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Set("Content-Type", contentType)
+}
+
+// isTokenRequest reports whether req, or the request a redirect chain
+// began with, is one of go-containerregistry's token exchanges: its OAuth
+// POST (refreshOauth), a form carrying the refresh token, or its GET
+// (refreshBasic), which always sets scope and service. Its registry reads
+// are GETs and HEADs without a query.
+func isTokenRequest(req *http.Request) bool {
+	first := req
+	for first.Response != nil && first.Response.Request != nil {
+		first = first.Response.Request
+	}
+	switch first.Method {
+	case http.MethodPost:
+		ct, _, _ := mime.ParseMediaType(first.Header.Get("Content-Type"))
+		return ct == "application/x-www-form-urlencoded"
+	case http.MethodGet:
+		q := first.URL.Query()
+		return q.Has("scope") || q.Has("service")
+	}
+	return false
+}
+
+// maxTokenResponseBytes caps the token response tokenResponse reads.
+const maxTokenResponseBytes = 1 << 20
+
+// tokenResponse returns resp, the answer to a token exchange, with its body
+// only when it is 200 OK and carries a token. go-containerregistry puts the
+// whole body in its error otherwise (transport.CheckError for an error
+// status, "no token in bearer response" for a 200 without one), and a token
+// service's body can echo the refresh token the OAuth form sent or carry a
+// refresh token of its own, which redactURLQueries can't see in a JSON field.
+// The status stays, so it still reaches the error.
+func tokenResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("reading the token response from %s (status %d): %w", guardOrigin(req.URL), resp.StatusCode, redactURLQueries(err))
+	}
+	if len(raw) > maxTokenResponseBytes {
+		return nil, fmt.Errorf("refusing the token response from %s (status %d): it is over %d bytes", guardOrigin(req.URL), resp.StatusCode, maxTokenResponseBytes)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, contentType := withheldTokenError(raw)
+		replaceBody(resp, body, contentType)
+		return resp, nil
+	}
+	if !hasToken(raw) {
+		// An empty object, so go-containerregistry's error says no token
+		// came back and quotes nothing the service sent.
+		replaceBody(resp, "{}", "application/json")
+		return resp, nil
+	}
+	replaceBody(resp, string(raw), resp.Header.Get("Content-Type"))
+	return resp, nil
+}
+
+// hasToken reports whether raw, a token response's body, is a JSON object
+// with a token or access_token, the ones go-containerregistry uses.
+func hasToken(raw []byte) bool {
+	var tok struct {
+		Token       string `json:"token"`
+		AccessToken string `json:"access_token"`
+	}
+	return json.Unmarshal(raw, &tok) == nil && (tok.Token != "" || tok.AccessToken != "")
+}
+
+// withheldTokenBody replaces the body of a token exchange's failure.
+const withheldTokenBody = "(token response body withheld: a token service's error can repeat the credential it was sent)"
+
+// errorCode matches a registry error code, as the distribution spec's
+// error codes are written (DENIED, UNAUTHORIZED).
+var errorCode = regexp.MustCompile(`^[A-Z][A-Z_]{0,63}$`)
+
+// withheldTokenError returns the body and content type that replace a
+// token exchange's error body raw. A registry error document keeps each
+// error's code, the diagnostic go-containerregistry prints first, and
+// drops its message and detail, which can repeat what the request sent;
+// anything else is withheld whole.
+func withheldTokenError(raw []byte) (string, string) {
+	var doc struct {
+		Errors []struct {
+			Code string `json:"code"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Errors) == 0 {
+		return withheldTokenBody, "text/plain; charset=utf-8"
+	}
+	type safeError struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	out := struct {
+		Errors []safeError `json:"errors"`
+	}{}
+	for _, e := range doc.Errors {
+		if !errorCode.MatchString(e.Code) {
+			return withheldTokenBody, "text/plain; charset=utf-8"
+		}
+		out.Errors = append(out.Errors, safeError{Code: e.Code, Message: "(message withheld)"})
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return withheldTokenBody, "text/plain; charset=utf-8"
+	}
+	return string(b), "application/json"
 }
 
 // withheldBody replaces the body of a non-200 response that registryGuard
@@ -353,10 +471,39 @@ func realmQuery(req *http.Request) bool {
 	return false
 }
 
-// sameOrigin reports whether a and b have the same scheme and host, the
-// port included, as net/http compares them for a redirect's headers.
+// sameOrigin reports whether a and b are the same origin as the transport
+// dials it: scheme, the host in the ASCII form net/http looks up (IDNA's
+// lookup profile), and the effective port, a default one explicit or not.
+// A host either can't normalize is never the same origin, so a body never
+// follows a redirect whose destination can't be told apart.
 func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+	ka, oka := dialOrigin(a)
+	kb, okb := dialOrigin(b)
+	return oka && okb && ka == kb
+}
+
+// dialOrigin returns u's scheme, ASCII host and effective port, and false
+// if its host has no IDNA lookup form. strings.EqualFold is no substitute:
+// it matches the final and medial sigma (ς, σ), which IDNA keeps apart as
+// two DNS names.
+func dialOrigin(u *url.URL) (string, bool) {
+	scheme := strings.ToLower(u.Scheme)
+	host, err := idna.Lookup.ToASCII(u.Hostname())
+	if err != nil || host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return "", false
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(strings.ToLower(host), port), true
 }
 
 // isFollowedRedirect reports whether net/http's client follows a response
@@ -736,8 +883,12 @@ func checkManifest(img ggcrv1.Image) error {
 // the member nor its value, either of which may carry a signed URL.
 func checkRepeatedMembers(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	var walk func() error
-	walk = func() error {
+	// exact is true for an object that decodes into a Go map, annotations,
+	// whose keys encoding/json compares exactly: two keys differing only
+	// in case are two entries, as Docker's import keeps them. A struct's
+	// members match its fields case-insensitively, so they are folded.
+	var walk func(exact bool) error
+	walk = func(exact bool) error {
 		tok, err := dec.Token()
 		if err != nil {
 			return err
@@ -751,12 +902,15 @@ func checkRepeatedMembers(raw []byte) error {
 					return err
 				}
 				key, _ := k.(string)
-				f := foldName(key)
+				f := key
+				if !exact {
+					f = foldName(key)
+				}
 				if seen[f] {
 					return errRepeatedMember
 				}
 				seen[f] = true
-				if err := walk(); err != nil {
+				if err := walk(!exact && f == foldName("annotations")); err != nil {
 					return err
 				}
 			}
@@ -764,7 +918,7 @@ func checkRepeatedMembers(raw []byte) error {
 			return err
 		case json.Delim('['):
 			for dec.More() {
-				if err := walk(); err != nil {
+				if err := walk(false); err != nil {
 					return err
 				}
 			}
@@ -773,7 +927,7 @@ func checkRepeatedMembers(raw []byte) error {
 		}
 		return nil
 	}
-	if err := walk(); err != nil {
+	if err := walk(false); err != nil {
 		if errors.Is(err, errRepeatedMember) {
 			return errors.New("its manifest has an object that names a member twice, whose first value the archive would send while this check reads the last; republish the image without repeated members")
 		}

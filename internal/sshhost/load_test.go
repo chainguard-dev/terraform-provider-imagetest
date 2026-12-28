@@ -1671,6 +1671,11 @@ func TestLoadImageDescriptorURLs(t *testing.T) {
 		{name: "signed URL on a layer", path: "layers.1", urls: signedURL, wantErr: "layer 1 descriptor lists download URLs"},
 		{name: "signed URL on the config", path: "config", urls: signedURL, wantErr: "config descriptor lists download URLs"},
 		{name: "signed URL on the subject", path: "subject", urls: signedURL, wantErr: "subject descriptor lists download URLs"},
+		// Annotations decode into a map, whose keys Go compares exactly:
+		// two differing only in case are two annotations, and load. An
+		// exact repeat is still refused.
+		{name: "annotations differing only in case", path: "layers.0", raw: `"annotations":{"com.example.revision":"a","com.example.Revision":"b"}`},
+		{name: "annotation named twice", path: "config", raw: `"annotations":{"com.example.revision":"a","com.example.revision":"b"}`, wantErr: "names a member twice"},
 		{name: "null urls member", path: "layers.0", urls: `null`},
 		{name: "empty urls member", path: "layers.0", urls: `[]`},
 	} {
@@ -2038,9 +2043,36 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
+		// A token service's 200 without a token, but with a refresh token,
+		// which go-containerregistry would quote whole in its error.
+		{name: "OAuth token response without a token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				_, _ = io.WriteString(w, `{"refresh_token":"placeholder-new-refresh-token"}`)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		{name: "token GET response without a token", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				_, _ = io.WriteString(w, `{"refresh_token":"placeholder-new-refresh-token"}`)
+				return
+			}
+			bearer(w, "/token")
+		}},
+		// A token service's error echoing the OAuth form, refresh token
+		// and all, with no query on the realm.
+		{name: "token service error echoing the refresh token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), wantErr: "400", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/token" {
+				_ = r.ParseForm()
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"error":"invalid_grant","error_description":"rejected %s"}`, r.PostForm.Get("refresh_token"))
+				return
+			}
+			bearer(w, "/token")
+		}},
 		// A realm with a query of its own, which the token service's error
 		// body repeats in a path-only form.
-		{name: "token service error repeating the realm query", wantErr: "403", registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token service error repeating the realm query", wantErr: "DENIED", registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = fmt.Fprintf(w, `{"errors":[{"code":"DENIED","message":"denied %s"}]}`, r.URL.RequestURI())
@@ -2386,24 +2418,34 @@ func TestLoadImageSignedBlobURL(t *testing.T) {
 }
 
 // TestRegistryGuardKeepsDirectErrorBody checks that registryGuard passes on
-// the error body of a request that no redirect sent, a token request with
-// its scope query say, since that body is the registry's own diagnostic.
+// the error body of a registry read that no redirect sent, since that body
+// is the registry's own diagnostic, and that a token exchange's error keeps
+// only its codes: a token service's message can repeat the credential.
 func TestRegistryGuardKeepsDirectErrorBody(t *testing.T) {
-	const body = `{"errors":[{"code":"DENIED","message":"requested access to the resource is denied"}]}`
+	const body = `{"errors":[{"code":"DENIED","message":"requested access to the resource is denied placeholder"}]}`
 	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})}
-	req := httptest.NewRequest(http.MethodGet, "https://registry.example.com/token?scope=repository:a:pull&service=registry", nil)
-	resp, err := g.RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != body {
-		t.Errorf("body = %q, want %q", got, body)
+	for _, tc := range []struct{ name, target, want string }{
+		{"registry read", "https://registry.example.com/v2/a/manifests/latest", body},
+		{"token request", "https://registry.example.com/token?scope=repository:a:pull&service=registry", `{"errors":[{"code":"DENIED","message":"(message withheld)"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := g.RoundTrip(httptest.NewRequest(http.MethodGet, tc.target, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("body = %q, want %q", got, tc.want)
+			}
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("status = %d, want 403", resp.StatusCode)
+			}
+		})
 	}
 }
 
@@ -2936,6 +2978,41 @@ func TestRedactURLQueries(t *testing.T) {
 	} {
 		if got := redactURLQueries(errors.New(msg)).Error(); got != want {
 			t.Errorf("redactURLQueries(%q) = %q, want %q", msg, got, want)
+		}
+	}
+}
+
+// TestSameOrigin checks the origin a body may follow a redirect within:
+// the host as the transport dials it, IDNA's lookup form, and the
+// effective port.
+func TestSameOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://registry.example/token", "https://registry.example/token/", true},
+		{"https://registry.example/token", "https://REGISTRY.example/token", true},
+		{"https://registry.example/token", "https://registry.example:443/token/", true},
+		{"http://127.0.0.1/token", "http://127.0.0.1:80/token", true},
+		{"https://registry.example/token", "https://registry.example:8443/token", false},
+		{"https://registry.example/token", "http://registry.example/token", false},
+		// strings.EqualFold matches the medial and final sigma; DNS
+		// lookups don't.
+		{"https://token\u03c3.example/token", "https://token\u03c2.example/token", false},
+		{"https://tokens.example/token", "https://other.example/token", false},
+		// A host with no IDNA lookup form is never the same origin.
+		{"https://a\u200d.example/token", "https://a\u200d.example/token", false},
+	} {
+		a, err := url.Parse(tc.a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := url.Parse(tc.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sameOrigin(a, b); got != tc.want {
+			t.Errorf("sameOrigin(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
 		}
 	}
 }
