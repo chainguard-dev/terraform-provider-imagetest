@@ -224,7 +224,7 @@ const maxRedirects = 10
 //     for as long as its context lasts.
 //
 // It also sends no request's Referer, and withholds the body of a response
-// that a redirected request with a query got and that did not succeed, as
+// that a redirected request with a query got and that was not 200 OK, as
 // RoundTrip describes: either could carry a presigned blob URL's signature.
 type registryGuard struct{ inner http.RoundTripper }
 
@@ -276,9 +276,11 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	// A request that a redirect sent to a URL with a query, a presigned
-	// blob URL's say, has its response body withheld unless it succeeded
-	// (2xx): a redirect net/http doesn't follow (a 3xx without a Location,
-	// say) reaches go-containerregistry as a failure too.
+	// blob URL's say, has its response body withheld unless it is 200 OK,
+	// the only status go-containerregistry's blob and manifest reads accept
+	// (remote.fetcher): any other 2xx, 202 Accepted from a gateway queueing
+	// a cold read say, and a redirect net/http doesn't follow (a 3xx without
+	// a Location, say) reach it as a failure too.
 	// go-containerregistry puts an error response's body in its error
 	// (transport.CheckError), and an object store's error body can repeat
 	// the request target, signature and all, in a form (a path-absolute
@@ -287,7 +289,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// the status still reaches the error. A request the registry or its token realm is sent directly
 	// keeps its body, the registry's own diagnostics: go-containerregistry
 	// puts no credential in such a request's query.
-	if (resp.StatusCode < 200 || resp.StatusCode > 299) && req.Response != nil && req.URL.RawQuery != "" {
+	if resp.StatusCode != http.StatusOK && req.Response != nil && req.URL.RawQuery != "" {
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(strings.NewReader(withheldBody))
 		resp.ContentLength = int64(len(withheldBody))
@@ -303,7 +305,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// withheldBody replaces the body of an error response that registryGuard
+// withheldBody replaces the body of a non-200 response that registryGuard
 // withholds.
 const withheldBody = "(response body withheld: the request was redirected to a URL with a query, which the body may repeat)"
 

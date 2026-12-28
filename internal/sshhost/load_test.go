@@ -1839,8 +1839,8 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 // registry redirects to a presigned URL, which then fails with a body that
 // repeats the request target, as an object store's error does, leaves the
 // signature out of both the load's error and its warning: whether it fails
-// with an error status or with a redirect net/http doesn't follow (a 301
-// or 307 without a Location).
+// with an error status, a 2xx other than 200 (202), or a redirect net/http
+// doesn't follow (a 301 or 307 without a Location).
 func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 	const signature = "placeholder-signature"
 	for _, tc := range []struct {
@@ -1851,6 +1851,8 @@ func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 		{name: "error status", status: http.StatusForbidden, wantStatus: "403"},
 		{name: "redirect without Location", status: http.StatusMovedPermanently, wantStatus: "301"},
 		{name: "temporary redirect without Location", status: http.StatusTemporaryRedirect, wantStatus: "307"},
+		// A 2xx other than 200: go-containerregistry's blob read accepts only 200 and puts the body in its error.
+		{name: "accepted", status: http.StatusAccepted, wantStatus: "202"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
