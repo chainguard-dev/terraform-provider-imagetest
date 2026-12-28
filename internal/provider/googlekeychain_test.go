@@ -3,6 +3,7 @@ package provider
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,5 +75,35 @@ func TestGoogleKeychainNotGoogle(t *testing.T) {
 		if auth, err := g.Resolve(reg); err != nil || auth != authn.Anonymous {
 			t.Errorf("Resolve(%q) = %v, %v, want Anonymous", host, auth, err)
 		}
+	}
+}
+
+// TestStoreKeychainsShareGoogle checks that two provider stores, as two
+// provider aliases make, resolve Google's credential once between them:
+// gcloud runs once, not once per store.
+func TestStoreKeychainsShareGoogle(t *testing.T) {
+	// No Application Default Credentials, so the keychain falls back to gcloud.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "none.json"))
+	runs := filepath.Join(t.TempDir(), "runs")
+	old := sharedGoogleKeychain
+	sharedGoogleKeychain = &googleKeychain{gcloudBin: fakeGcloud(t,
+		`echo run >>`+runs+`; echo '{"credential":{"access_token":"tok","token_expiry":"2030-01-02T03:04:05Z"}}'`)}
+	t.Cleanup(func() { sharedGoogleKeychain = old })
+
+	reg, err := name.NewRegistry("gcr.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := newStoreKeychain().Resolve(reg); err != nil {
+			t.Fatalf("store %d: Resolve() = %v", i, err)
+		}
+	}
+	out, err := os.ReadFile(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(out), "run"); n != 1 {
+		t.Errorf("gcloud ran %d times for two stores, want once", n)
 	}
 }

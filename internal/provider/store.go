@@ -43,8 +43,16 @@ type ProviderStore struct {
 	logsDirectory        string // Base directory for test logs
 }
 
+// sharedGoogleKeychain is every provider store's Google keychain. Like
+// google.Keychain, it resolves once per process, so provider aliases share
+// one credential and its refreshes instead of each running gcloud.
+var sharedGoogleKeychain = &googleKeychain{}
+
+// newStoreKeychain is the keychain a provider store reads registries with.
+func newStoreKeychain() authn.Keychain { return providerKeychain(sharedGoogleKeychain) }
+
 func NewProviderStore(repo name.Repository) (*ProviderStore, error) {
-	kc := providerKeychain(&googleKeychain{})
+	kc := newStoreKeychain()
 	ropts := newRegistryOptions(kc)
 
 	pusher, err := remote.NewPusher(ropts...)
