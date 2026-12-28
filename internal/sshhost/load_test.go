@@ -1981,6 +1981,10 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 	// redirect to. The test's TLS dialer reaches the registry's own
 	// server for it, which counts its requests as foreign.
 	const tokenHost = "tokens.example.com"
+	// publicRealm is a token service on a public address (TEST-NET-1),
+	// which the TLS dialer also reaches the registry's server for. Its
+	// requests are not foreign; those to any other authority are.
+	const publicRealm = "192.0.2.1:5000"
 	for _, tc := range []struct {
 		name     string
 		registry http.HandlerFunc    // over HTTPS; nil when HTTPS connections fail
@@ -2043,18 +2047,19 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			bearer(w, "/token")
 		}},
-		// The same address as an IPv4-mapped IPv6 literal: another HTTP
-		// authority, which a proxy can route to another service. The test
-		// registry's private address also trips go-containerregistry's own
-		// realm check, so any error does; TestSameOrigin checks the guard's
-		// side, and the count below that the other authority gets nothing.
-		{name: "token redirect to the IPv4-mapped address", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/token" {
-				h, port, _ := net.SplitHostPort(host)
+		// A token service on a public address redirecting to the same
+		// address as an IPv4-mapped IPv6 literal: another HTTP authority,
+		// which a proxy can route to another service. The address is public
+		// so that go-containerregistry's own realm check lets the request
+		// through and the guard is what refuses it.
+		{name: "token redirect to the IPv4-mapped address", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), wantErr: "to another origin", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == publicRealm {
+				h, port, _ := net.SplitHostPort(publicRealm)
 				http.Redirect(w, r, "https://[::ffff:"+h+"]:"+port+"/token", http.StatusTemporaryRedirect)
 				return
 			}
-			bearer(w, "/token")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+publicRealm+`/token",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
 		}},
 		// A redirect status without a Location, which net/http returns as
 		// it is, its body echoing the refresh token.
@@ -2125,7 +2130,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			tlsAddr := ""
 			if tc.registry != nil {
 				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Host != host {
+					if r.Host != host && r.Host != publicRealm {
 						foreign.Add(1)
 						w.WriteHeader(http.StatusNotFound)
 						return
