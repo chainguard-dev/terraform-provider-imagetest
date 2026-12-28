@@ -190,7 +190,7 @@ func (p *ImageTestProvider) Configure(ctx context.Context, req provider.Configur
 		}
 	}
 
-	store, err := newProviderStore(repo, p.storeKeychain())
+	store, err := newProviderStore(ctx, repo, p.storeKeychain())
 	if err != nil {
 		resp.Diagnostics.AddError("failed to create provider store", err.Error())
 		return

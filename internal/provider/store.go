@@ -53,12 +53,15 @@ var sharedGoogleKeychain = &googleKeychain{}
 // newStoreKeychain is the keychain a provider store reads registries with.
 func newStoreKeychain() authn.Keychain { return providerKeychain(sharedGoogleKeychain) }
 
-func NewProviderStore(repo name.Repository) (*ProviderStore, error) {
-	return newProviderStore(repo, newStoreKeychain())
+// NewProviderStore makes a provider store. ctx bounds only the entrypoint
+// read it makes: the store's registry options carry no context, since each
+// resource adds its own request's.
+func NewProviderStore(ctx context.Context, repo name.Repository) (*ProviderStore, error) {
+	return newProviderStore(ctx, repo, newStoreKeychain())
 }
 
 // newProviderStore is NewProviderStore reading registries with kc.
-func newProviderStore(repo name.Repository, kc authn.Keychain) (*ProviderStore, error) {
+func newProviderStore(ctx context.Context, repo name.Repository, kc authn.Keychain) (*ProviderStore, error) {
 	ropts := newRegistryOptions(kc)
 
 	pusher, err := remote.NewPusher(ropts...)
@@ -73,7 +76,8 @@ func newProviderStore(repo name.Repository, kc authn.Keychain) (*ProviderStore, 
 	}
 	ropts = append(ropts, remote.Reuse(puller))
 
-	el, err := getEntrypointLayers(ropts...)
+	// A copy with ctx: the store keeps ropts without it.
+	el, err := getEntrypointLayers(append(slices.Clip(ropts), remote.WithContext(ctx))...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get entrypoint layers: %w", err)
 	}

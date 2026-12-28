@@ -330,3 +330,27 @@ func TestRegistryOptionsRefusePlainHTTPOffLoopback(t *testing.T) {
 func registryKeychainFor(registry string) authn.Keychain {
 	return registryKeychain{registry: registry, auth: &authn.Basic{Username: "u", Password: "p"}}
 }
+
+// TestNewProviderStoreEntrypointContext makes a provider store whose
+// entrypoint is on a registry only a stalled Docker credential helper
+// covers: the entrypoint read runs under Configure's context, so the store
+// returns at that context's deadline and the helper no longer runs.
+func TestNewProviderStoreEntrypointContext(t *testing.T) {
+	const host = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+	pid := dockerauthtest.StallingHelper(t, host)
+	t.Setenv("IMAGETEST_ENTRYPOINT_REF", host+"/imagetest/entrypoint:latest")
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := newProviderStore(ctx, name.Repository{}, providerKeychain(authn.NewMultiKeychain()))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("newProviderStore() = %v, want the context's deadline", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("newProviderStore() returned after %s, want soon after its 500ms deadline", elapsed)
+	}
+	if p, running := dockerauthtest.StillRunning(t, pid); running {
+		t.Errorf("the credential helper (pid %d) still runs after the store returned", p)
+	}
+}
