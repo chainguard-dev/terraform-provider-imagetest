@@ -17,6 +17,7 @@ import (
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/docker"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/drivers"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
 	issh "github.com/chainguard-dev/terraform-provider-imagetest/internal/ssh"
@@ -153,7 +154,7 @@ func (h *Host) pullImage(ctx context.Context, cli *client.Client, ref name.Refer
 	case h.pullsOnHost(ref):
 		pull = func(ctx context.Context) error { return h.pullOnHost(ctx, ref) }
 	default:
-		auth, err := callerRegistryAuth(ref)
+		auth, err := callerRegistryAuth(ctx, ref)
 		if err != nil {
 			return err
 		}
@@ -182,14 +183,16 @@ func (h *Host) pullImage(ctx context.Context, cli *client.Client, ref name.Refer
 }
 
 // callerRegistryAuth returns the caller's credentials for ref's registry from
-// the default keychain, encoded for the Docker API's RegistryAuth.
-func callerRegistryAuth(ref name.Reference) (string, error) {
-	auth, err := authn.DefaultKeychain.Resolve(ref.Context().Registry)
+// Docker's config, encoded for the Docker API's RegistryAuth. It reads them
+// with dockerauth.Keychain under ctx, so a stalled credential helper is
+// killed when ctx ends, and can't hold the host lock past it.
+func callerRegistryAuth(ctx context.Context, ref name.Reference) (string, error) {
+	auth, err := authn.Resolve(ctx, dockerauth.Keychain, ref.Context().Registry)
 	if err != nil {
 		return "", fmt.Errorf("resolving registry auth: %w", err)
 	}
 
-	authConfig, err := auth.Authorization()
+	authConfig, err := authn.Authorization(ctx, auth)
 	if err != nil {
 		return "", fmt.Errorf("getting auth config: %w", err)
 	}

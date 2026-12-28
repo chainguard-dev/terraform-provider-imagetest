@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth/dockerauthtest"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
@@ -377,6 +378,15 @@ func importLayout(files map[string][]byte) (map[string]fakeImage, error) {
 	}
 	out := map[string]fakeImage{}
 	for _, desc := range idx.Manifests {
+		// containerd walks an image by its descriptor's mediaType, matched
+		// whole (images.Manifest in containerd core/images/image.go), so
+		// the real store imports an image of any other type but can't use
+		// it. This refuses it at once.
+		switch desc.MediaType {
+		case ocispec.MediaTypeImageManifest, string(types.DockerManifestSchema2):
+		default:
+			return nil, fmt.Errorf("manifest %s has media type %q, which containerd can't walk", desc.Digest, desc.MediaType)
+		}
 		raw, err := get(desc.Digest.String())
 		if err != nil {
 			return nil, err
@@ -790,6 +800,80 @@ func TestLoadImageRegistryKeychain(t *testing.T) {
 	img, ok := d.lookup(LoadedName(ref).String())
 	if want := wantID(t, classicStore, images[1]); !ok || img.ID != want {
 		t.Errorf("daemon has %s as %q, want the arm64 image's ID %s", LoadedName(ref), img.ID, want)
+	}
+}
+
+// TestLoadImageStalledCredentialHelper loads from a registry whose Docker
+// credential helper never answers, as one stalled fetching an ECR token
+// does, with the default keychain. The load returns at its context's
+// deadline, before any load request, and the helper is no longer running,
+// so a stall can't hold the host lock past setup's deadline.
+func TestLoadImageStalledCredentialHelper(t *testing.T) {
+	ref, _ := testRegistry(t, linuxAMD64)
+	pid := dockerauthtest.StallingHelper(t, ref.Context().RegistryStr())
+	d := &fakeDaemon{arch: "amd64"}
+	cli := fakeDaemonClient(t, d)
+	const timeout = time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+
+	start := time.Now()
+	h := &Host{LoadImagesOverSSH: true}
+	err := h.pullImage(ctx, cli, ref)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pullImage() = %v, want the context's deadline", err)
+	}
+	if elapsed := time.Since(start); elapsed > timeout+3*time.Second {
+		t.Errorf("pullImage() returned after %s, want soon after its %s deadline", elapsed, timeout)
+	}
+	if d.loadRequests != 0 {
+		t.Errorf("load requests = %d, want 0", d.loadRequests)
+	}
+	if p, running := dockerauthtest.StillRunning(pid); running {
+		t.Errorf("the credential helper (pid %d) still runs after the load returned", p)
+	}
+}
+
+// TestPullImageStalledCredentialHelper pulls, through the daemon, from a
+// registry whose Docker credential helper never answers. The pull returns
+// at its context's deadline, and the helper is no longer running.
+func TestPullImageStalledCredentialHelper(t *testing.T) {
+	ref, _ := testRegistry(t, linuxAMD64)
+	pid := dockerauthtest.StallingHelper(t, ref.Context().RegistryStr())
+	d := &fakeDaemon{arch: "amd64"}
+	cli := fakeDaemonClient(t, d)
+	const timeout = time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+
+	start := time.Now()
+	err := (&Host{}).pullImage(ctx, cli, ref)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pullImage() = %v, want the context's deadline", err)
+	}
+	if elapsed := time.Since(start); elapsed > timeout+3*time.Second {
+		t.Errorf("pullImage() returned after %s, want soon after its %s deadline", elapsed, timeout)
+	}
+	if p, running := dockerauthtest.StillRunning(pid); running {
+		t.Errorf("the credential helper (pid %d) still runs after the pull returned", p)
+	}
+}
+
+// TestCanonicalMediaType drops a media type's parameters, a malformed one
+// too, and leaves a type that doesn't parse as it is.
+func TestCanonicalMediaType(t *testing.T) {
+	for in, want := range map[types.MediaType]types.MediaType{
+		types.OCIManifestSchema1:                                 types.OCIManifestSchema1,
+		types.OCIManifestSchema1 + "; charset=utf-8":             types.OCIManifestSchema1,
+		types.OCIManifestSchema1 + "; charset":                   types.OCIManifestSchema1,
+		"Application/VND.OCI.Image.Index.v1+JSON; charset=utf-8": types.OCIImageIndex,
+		types.DockerManifestSchema2 + ";charset=utf-8;q=1":       types.DockerManifestSchema2,
+		"":                    "",
+		"not a media type; x": "not a media type; x",
+	} {
+		if got := canonicalMediaType(in); got != want {
+			t.Errorf("canonicalMediaType(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -1509,6 +1593,43 @@ func TestLoadImageRawPreflight(t *testing.T) {
 	}
 }
 
+// paramContentType is an OCI image manifest's media type with a parameter,
+// as a registry may send it as the manifest's Content-Type.
+const paramContentType = types.OCIManifestSchema1 + "; charset=utf-8"
+
+// pushParamContentTypeImage pushes an image for platform to a new
+// in-process registry, which serves its manifest with paramContentType,
+// and returns its by-digest reference.
+func pushParamContentTypeImage(t *testing.T, platform ggcrv1.Platform) name.Digest {
+	t.Helper()
+	repo, serve := rawManifestRepo(t)
+	config, layers := imageBlobs(t, platform, "sha256", "sha256", "sha256")
+	serveWithParam := func(_ types.MediaType, b []byte) ocispec.Descriptor { return serve(paramContentType, b) }
+	desc := pushRawImageEdited(t, repo, serveWithParam, nil, config, layers...)
+	return repo.Digest(desc.Digest.String())
+}
+
+// TestLoadImageContentTypeParameter loads an image whose registry sends
+// its manifest's Content-Type with a parameter, into each store. The
+// archive's index.json names the manifest by its media type alone, which
+// the containerd store matches whole, so the image is usable there too.
+func TestLoadImageContentTypeParameter(t *testing.T) {
+	for _, store := range stores {
+		t.Run(string(store), func(t *testing.T) {
+			ref := pushParamContentTypeImage(t, linuxAMD64)
+			d := &fakeDaemon{arch: "amd64", store: store}
+			cli := fakeDaemonClient(t, d)
+
+			if err := loadImage(t.Context(), cli, ref, Registry{}); err != nil {
+				t.Fatalf("loadImage() = %v", err)
+			}
+			if _, ok := d.lookup(LoadedName(ref).String()); !ok {
+				t.Errorf("the daemon has no image %s", LoadedName(ref))
+			}
+		})
+	}
+}
+
 // TestLoadImageRegistryGuard checks the transport a load reads through
 // (registryGuard). A load sends nothing over plain HTTP to a registry that
 // is not on a loopback address, its credentials least of all: not when
@@ -2020,6 +2141,29 @@ func TestLoadImageDocker(t *testing.T) {
 	if _, err := cli.ImageInspect(ctx, ref.String()); !cerrdefs.IsNotFound(err) {
 		t.Errorf("inspecting the registry reference %s = %v, want not found on a daemon that never pulled it", ref, err)
 	}
+
+	// An image whose registry sends its manifest's Content-Type with a
+	// parameter loads, and a container is created from it: the containerd
+	// store matches the archive's media type whole when it walks the image.
+	paramRef := pushParamContentTypeImage(t, own)
+	paramTag := LoadedName(paramRef)
+	dockerCleanup(t, "image "+paramTag.String(), func(ctx context.Context) error {
+		_, err := cli.ImageRemove(ctx, paramTag.String(), client.ImageRemoveOptions{Force: true})
+		return err
+	})
+	if err := loadImage(ctx, cli, paramRef, Registry{}); err != nil {
+		t.Fatalf("loadImage() of an image served as %q = %v", paramContentType, err)
+	}
+	paramCreated, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{Image: paramTag.String(), Cmd: []string{"true"}},
+	})
+	if err != nil {
+		t.Fatalf("creating a container from %s, served as %q: %v", paramTag, paramContentType, err)
+	}
+	dockerCleanup(t, "container "+paramCreated.ID, func(ctx context.Context) error {
+		_, err := cli.ContainerRemove(ctx, paramCreated.ID, client.ContainerRemoveOptions{Force: true})
+		return err
+	})
 }
 
 // cleanupTimeout bounds each removal dockerCleanup registers.

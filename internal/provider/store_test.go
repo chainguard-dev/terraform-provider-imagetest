@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth/dockerauthtest"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -117,6 +118,31 @@ func TestEntrypointPathAllowed(t *testing.T) {
 	}
 	for _, p := range denied {
 		assert.False(t, entrypointPathAllowed(p), "expected %q to be denied", p)
+	}
+}
+
+// TestProviderKeychainStalledDockerHelper resolves a registry that only
+// Docker's config covers, through a credential helper that never answers,
+// as ECR's does when it stalls fetching a token. The resolve returns at
+// the caller's deadline and the helper is no longer running, so an ssh
+// load can't hold the host lock past its deadline.
+func TestProviderKeychainStalledDockerHelper(t *testing.T) {
+	pid := dockerauthtest.StallingHelper(t, "123456789012.dkr.ecr.us-east-1.amazonaws.com")
+	reg, err := name.NewRegistry("123456789012.dkr.ecr.us-east-1.amazonaws.com")
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = authn.Resolve(ctx, providerKeychain(authn.NewMultiKeychain()), reg)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Resolve() = %v, want the context's deadline", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Resolve() returned after %s, want soon after its 500ms deadline", elapsed)
+	}
+	if p, running := dockerauthtest.StillRunning(pid); running {
+		t.Errorf("the credential helper (pid %d) still runs after the resolve returned", p)
 	}
 }
 

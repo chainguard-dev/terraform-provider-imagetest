@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/chainguard-dev/clog"
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
@@ -75,7 +77,7 @@ func (h *Host) containerImage(ref name.Reference) string {
 }
 
 // loadImage copies ref into the host's daemon over the Docker tunnel. It
-// reads the image from its registry with ropts (see remoteImage), selecting
+// reads the image from its registry with reg (see remoteImage), selecting
 // from a multi-arch index for the daemon's platform (see daemonPlatform and
 // selectManifest), so no registry credential reaches the host. When the
 // daemon already has the image under its loaded name, with an ID that is
@@ -251,7 +253,8 @@ func isLoopback(host string) bool {
 // transport) that skips registryGuard.
 type Registry struct {
 	// Keychain resolves the registry's credentials. Nil means
-	// authn.DefaultKeychain.
+	// dockerauth.Keychain: Docker's config, as authn.DefaultKeychain reads
+	// it, with any credential helper run under the read's context.
 	Keychain authn.Keychain
 	// UserAgent is sent with each registry request. Empty means
 	// go-containerregistry's own.
@@ -263,7 +266,7 @@ type Registry struct {
 func (reg Registry) options(ctx context.Context) []remote.Option {
 	kc := reg.Keychain
 	if kc == nil {
-		kc = authn.DefaultKeychain
+		kc = dockerauth.Keychain
 	}
 	opts := []remote.Option{
 		remote.WithAuthFromKeychain(kc),
@@ -288,6 +291,12 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 	if err != nil {
 		return nil, fmt.Errorf("reading %s from its registry: %w", ref, err)
 	}
+	// The media type is the registry's Content-Type as it came, and the
+	// image read from desc keeps it as its own (ggcr's remoteImage), so it
+	// goes into the archive's index.json. The containerd store matches
+	// that descriptor's mediaType whole, so it can't walk an image whose
+	// type carries a parameter, such as "; charset=utf-8".
+	desc.MediaType = canonicalMediaType(desc.MediaType)
 	if !desc.MediaType.IsIndex() {
 		img, err := desc.Image()
 		if err != nil {
@@ -310,6 +319,20 @@ func remoteImage(ctx context.Context, ref name.Reference, platform ocispec.Platf
 		return nil, fmt.Errorf("selecting %s for the daemon's platform %s: %w", ref, platforms.FormatAll(platform), err)
 	}
 	return img, nil
+}
+
+// canonicalMediaType returns mt without parameters, in lower case, as
+// mime.ParseMediaType gives it: a registry may serve a manifest as
+// "application/vnd.oci.image.manifest.v1+json; charset=utf-8", which the
+// distribution spec lets a client read as the type alone. A malformed
+// parameter is dropped too ("; charset" with no value). A type that
+// doesn't parse, an empty one included, is returned as it is.
+func canonicalMediaType(mt types.MediaType) types.MediaType {
+	base, _, err := mime.ParseMediaType(string(mt))
+	if err != nil && (base == "" || !errors.Is(err, mime.ErrInvalidMediaParameter)) {
+		return mt
+	}
+	return types.MediaType(base)
 }
 
 // errNoMatch is returned when an index has no image for the platform.

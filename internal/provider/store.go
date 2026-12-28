@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -110,7 +111,9 @@ func newRegistryOptions(kc authn.Keychain) []remote.Option {
 // first and every refresh (see providerKeychain).
 const googleTokenTimeout = time.Minute
 
-// providerKeychain tries googleKC first, then Docker's config. googleKC is
+// providerKeychain tries googleKC first, then Docker's config
+// (dockerauth.Keychain, which runs a credential helper, such as ECR's,
+// under the caller's context and kills it when that ends). googleKC is
 // a googleKeychain outside tests. It builds its credential source once per
 // process, with the context of the first read it serves, and refreshes
 // tokens with that context for the rest of the process. That context can be
@@ -127,7 +130,7 @@ const googleTokenTimeout = time.Minute
 //     until its own context ends, whatever googleKC does meanwhile, so a
 //     stall can't outlast the apply or the ssh setup step waiting on it.
 func providerKeychain(googleKC authn.Keychain) authn.Keychain {
-	return authn.NewMultiKeychain(detachedKeychain{googleKC}, authn.DefaultKeychain)
+	return authn.NewMultiKeychain(detachedKeychain{googleKC}, dockerauth.Keychain)
 }
 
 // detachedKeychain resolves with kc under the caller's context minus its
