@@ -267,7 +267,8 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// carries the caller's refresh token (an identity token), and its realm
 	// redirect check lets a token service send it to another public HTTPS
 	// origin, so a body never follows a redirect off its origin.
-	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody && !sameOrigin(prev.Request.URL, req.URL) {
+	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody &&
+		(!sameOrigin(prev.Request.URL, req.URL) || !sameOrigin(sentAuthority(prev.Request), sentAuthority(req))) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would resend the request's body, which can carry a credential, to another origin", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
 	}
 	// net/http sets Referer on each redirect's request to the URL before
@@ -287,8 +288,8 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// net/http follows a redirect by parsing its Location against the
 	// request's URL, and quotes the raw Location in the error when that
 	// fails. A malformed Location can carry a presigned query too, in a
-	// form redactURLQueries may not recognize (a network-path reference
-	// with an invalid escape, say), so the response is refused here with an
+	// form redactURLQueries isn't sure to recognize (one percent-encoded
+	// or with a stray quote, say), so the response is refused here with an
 	// error that doesn't repeat it.
 	if isFollowedRedirect(resp.StatusCode) {
 		if loc := resp.Header.Get("Location"); loc != "" {
@@ -299,17 +300,19 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			// go-containerregistry's realm redirect check refuses a
 			// redirect off HTTPS before this guard sees the next request,
-			// and its error quotes the raw Location, whose query a
-			// path-only form ("http:/token?sig=...") carries past
-			// redactURLQueries. So a redirect this guard would refuse
-			// anyway, to plain HTTP off loopback or to another scheme, is
-			// refused at the response offering it.
+			// and its error quotes the raw Location, query and all
+			// ("http:/token?sig=..."). redactURLQueries strips the query
+			// of the forms it knows, but a redirect this guard would
+			// refuse anyway, to plain HTTP off loopback or to another
+			// scheme, is refused at the response offering it, with an
+			// error that names no target URL to redact.
 			if next.Scheme != "https" && (next.Scheme != "http" || !isLoopback(next.Hostname())) {
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("refusing the redirect from %s to %s: a load reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
 			}
 			// A hostless target ("https:/bucket/key?sig=...") fails in
-			// net/http with an error that quotes it, past redactURLQueries.
+			// net/http with an error that quotes it; refused here, the
+			// error doesn't repeat it, so nothing depends on redaction.
 			if next.Hostname() == "" {
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("refusing the redirect from %s: its Location has no host", guardOrigin(req.URL))
@@ -317,9 +320,9 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			// The redirect check of the client that sent req (net/http's
 			// default, or go-containerregistry's realm check) refuses the
 			// maxRedirects-th redirect before that request reaches here,
-			// and its error quotes the raw Location, which a relative one
-			// ("/token?credential=...") carries past redactURLQueries. So
-			// the response offering that redirect is refused here instead.
+			// and its error quotes the raw Location ("/token?credential=..."
+			// for a relative one). So the response offering that redirect
+			// is refused here instead, with an error that doesn't repeat it.
 			if hops+1 >= maxRedirects {
 				_ = resp.Body.Close()
 				return nil, fmt.Errorf("refusing %s: stopped after %d redirects", guardOrigin(req.URL), maxRedirects)
@@ -334,9 +337,9 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// a Location, say) reach it as a failure too.
 	// go-containerregistry puts an error response's body in its error
 	// (transport.CheckError), and an object store's error body can repeat
-	// the request target, signature and all, in a form (a path-absolute
-	// "/bucket/key?X-Amz-Signature=...", or inside XML) that
-	// redactURLQueries doesn't recognize. The status and headers stay, so
+	// the request target, signature and all, in a form redactURLQueries
+	// isn't sure to recognize (escaped inside XML or JSON, say). The
+	// status and headers stay, so
 	// the status still reaches the error. A request sent directly to the
 	// registry or its token realm keeps its body, the registry's own
 	// diagnostics, unless its query carries something go-containerregistry
@@ -514,14 +517,30 @@ func realmQuery(req *http.Request) bool {
 }
 
 // sameOrigin reports whether a and b are the same origin as the transport
-// dials it: scheme, the host in the ASCII form net/http looks up (IDNA's
-// lookup profile), and the effective port, a default one explicit or not.
-// A host either can't normalize is never the same origin, so a body never
-// follows a redirect whose destination can't be told apart.
+// dials it, and name the same HTTP authority: scheme, the host in the ASCII
+// form net/http looks up (IDNA's lookup profile), the host in the form
+// net/http writes in the Host header (raw Punycode, which maps nothing: a
+// fullwidth letter looks up as its ASCII one but is sent as another
+// authority, which a gateway can route elsewhere), and the effective port,
+// a default one explicit or not. A host either can't normalize is never
+// the same origin, so a body never follows a redirect whose destination
+// can't be told apart.
 func sameOrigin(a, b *url.URL) bool {
 	ka, oka := dialOrigin(a)
 	kb, okb := dialOrigin(b)
 	return oka && okb && ka == kb
+}
+
+// sentAuthority returns r's URL with the authority net/http sends in its
+// Host header: r.Host when set (net/http keeps it across a relative
+// redirect), else the URL's.
+func sentAuthority(r *http.Request) *url.URL {
+	if r.Host == "" {
+		return r.URL
+	}
+	u := *r.URL
+	u.Host = r.Host
+	return &u
 }
 
 // dialOrigin returns u's scheme, ASCII host and effective port, and false
@@ -540,6 +559,11 @@ func dialOrigin(u *url.URL) (string, bool) {
 	} else {
 		h, err := idna.Lookup.ToASCII(u.Hostname())
 		if err != nil || h == "" {
+			return "", false
+		}
+		// net/http's Host header form (httpguts.PunycodeHostPort).
+		sent, err := idna.Punycode.ToASCII(u.Hostname())
+		if err != nil || !strings.EqualFold(sent, h) {
 			return "", false
 		}
 		host = h
@@ -571,10 +595,11 @@ func isFollowedRedirect(code int) bool {
 
 // urlQuery matches the query of a URL in an error message, up to the
 // quote, space or end that closes the URL: an http or https URL, its
-// scheme in any case, with a host or without one ("https:/token?sig=..."),
-// a network-path reference ("//host/path?query") or a path-absolute one
-// ("/token?query").
-var urlQuery = regexp.MustCompile(`(?i)((?:https?:)?/[^\s"?]*)\?[^\s"]*`)
+// scheme in any case, with a host, without one ("https:/token?sig=...") or
+// opaque ("https:token?sig=...", which net/url parses with no host and
+// go-containerregistry accepts as a realm), a network-path reference
+// ("//host/path?query") or a path-absolute one ("/token?query").
+var urlQuery = regexp.MustCompile(`(?i)((?:https?:|/)[^\s"?]*)\?[^\s"]*`)
 
 // redactURLQueries returns err with the query of each URL in its message
 // replaced by "?REDACTED", and nil for nil. A registry can redirect a blob

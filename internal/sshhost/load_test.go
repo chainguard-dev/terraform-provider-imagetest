@@ -1985,11 +1985,17 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 	// which the TLS dialer also reaches the registry's server for. Its
 	// requests are not foreign; those to any other authority are.
 	const publicRealm = "192.0.2.1:5000"
+	// nameRealm is a token service on a DNS name, reached the same way.
+	const nameRealm = "token.example"
 	for _, tc := range []struct {
 		name     string
 		registry http.HandlerFunc    // over HTTPS; nil when HTTPS connections fail
 		auth     authn.Authenticator // the keychain's; nil for basic credentials
 		wantErr  string              // empty for any error
+		// tokenPost: the case's token service must receive the OAuth POST
+		// with its refresh token, so that the case exercises what the
+		// load does with the token service's answer.
+		tokenPost bool
 	}{
 		{name: "registry only on plain HTTP", wantErr: "plain HTTP"},
 		// go-containerregistry refuses this realm itself, before any request.
@@ -2063,7 +2069,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		}},
 		// A redirect status without a Location, which net/http returns as
 		// it is, its body echoing the refresh token.
-		{name: "token 307 without a Location echoing the refresh token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token 307 without a Location echoing the refresh token", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), tokenPost: true, registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_ = r.ParseForm()
 				w.WriteHeader(http.StatusTemporaryRedirect)
@@ -2095,7 +2101,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		// whole: the code could be the echoed credential.
 		// The code is the echoed refresh token, upper case and shaped like
 		// a code, so only the list of registry codes withholds it.
-		{name: "token error with an unknown code", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "PLACEHOLDER_REFRESH_TOKEN"}), registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "token error with an unknown code", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "PLACEHOLDER_REFRESH_TOKEN"}), tokenPost: true, registry: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/token" {
 				_ = r.ParseForm()
 				w.WriteHeader(http.StatusBadRequest)
@@ -2106,8 +2112,25 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 		}},
 		// A Bearer realm with a scheme but no host: net/http's error for
 		// the token request quotes it, query and all.
-		{name: "hostless token realm", registry: func(w http.ResponseWriter, r *http.Request) {
+		{name: "hostless token realm", wantErr: "no host", registry: func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="https:/token`+presigned+`",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		// The same as an opaque URL, with no slash after the scheme.
+		{name: "opaque token realm", wantErr: "no host", registry: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https:token`+presigned+`",service="imagetest"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}},
+		// A token service redirecting to its own name with a fullwidth
+		// letter: IDNA's lookup form is the same, so it is dialed the
+		// same, but net/http sends the raw Punycode as the Host, another
+		// authority, which a gateway can route to another backend.
+		{name: "token redirect to a fullwidth spelling of its host", auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "placeholder-refresh-token"}), wantErr: "to another origin", registry: func(w http.ResponseWriter, r *http.Request) {
+			if r.Host == nameRealm {
+				http.Redirect(w, r, "https://t\uff4fken.example/token", http.StatusTemporaryRedirect)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+nameRealm+`/token",service="imagetest"`)
 			w.WriteHeader(http.StatusUnauthorized)
 		}},
 		// A token service's 200 with an error that repeats the realm's
@@ -2173,11 +2196,14 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			// tlsHits counts the registry's requests. Past 50 it stops
 			// redirecting, so a broken limit fails the count below instead
 			// of growing without end.
-			var tlsHits, foreign atomic.Int32
+			var tlsHits, foreign, tokenPosts atomic.Int32
 			tlsAddr := ""
 			if tc.registry != nil {
 				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Host != host && r.Host != publicRealm {
+					if r.Method == http.MethodPost && r.URL.Path == "/token" && r.ParseForm() == nil && r.PostForm.Get("refresh_token") != "" {
+						tokenPosts.Add(1)
+					}
+					if r.Host != host && r.Host != publicRealm && r.Host != nameRealm {
 						foreign.Add(1)
 						w.WriteHeader(http.StatusNotFound)
 						return
@@ -2241,6 +2267,9 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 			}
 			if n := foreign.Load(); n != 0 {
 				t.Errorf("another origin received %d requests, want none", n)
+			}
+			if tc.tokenPost && tokenPosts.Load() == 0 {
+				t.Error("the token service received no OAuth POST with a refresh token")
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -3072,6 +3101,7 @@ func TestRedactURLQueries(t *testing.T) {
 	for msg, want := range map[string]string{
 		`failed to parse Location header "//blobs.example.com/a%zz?X-Amz-Signature=placeholder": invalid URL escape "%zz"`: `failed to parse Location header "//blobs.example.com/a%zz?REDACTED": invalid URL escape "%zz"`,
 		`Get "HTTPS://blobs.example.com/b?X-Amz-Signature=placeholder": EOF`:                                               `Get "HTTPS://blobs.example.com/b?REDACTED": EOF`,
+		`Post "https:token?X-Amz-Signature=placeholder": refusing`:                                                         `Post "https:token?REDACTED": refusing`,
 	} {
 		if got := redactURLQueries(errors.New(msg)).Error(); got != want {
 			t.Errorf("redactURLQueries(%q) = %q, want %q", msg, got, want)
@@ -3101,6 +3131,9 @@ func TestSameOrigin(t *testing.T) {
 		// strings.EqualFold matches the medial and final sigma; DNS
 		// lookups don't.
 		{"https://token\u03c3.example/token", "https://token\u03c2.example/token", false},
+		// A fullwidth letter looks up as its ASCII one, but net/http sends
+		// it as raw Punycode in the Host header: another authority.
+		{"https://token.example/token", "https://t\uff4fken.example/token", false},
 		{"https://tokens.example/token", "https://other.example/token", false},
 		// A host with no IDNA lookup form is never the same origin.
 		{"https://a\u200d.example/token", "https://a\u200d.example/token", false},
