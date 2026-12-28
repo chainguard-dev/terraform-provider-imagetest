@@ -288,13 +288,22 @@ type crossHostGrant struct {
 	authority *url.URL
 }
 
+// The scheme and hosts are copied: net/url slices them out of the string
+// it parsed, a redirect's whole Location header for a redirected request,
+// fragment and all, which a record would otherwise keep alive.
 func newCrossHostGrant(key string, origin, authority *url.URL) crossHostGrant {
 	return crossHostGrant{
 		key:       sha256.Sum256([]byte(key)),
-		origin:    &url.URL{Scheme: origin.Scheme, Host: origin.Host},
-		authority: &url.URL{Scheme: authority.Scheme, Host: authority.Host},
+		origin:    &url.URL{Scheme: strings.Clone(origin.Scheme), Host: strings.Clone(origin.Host)},
+		authority: &url.URL{Scheme: strings.Clone(authority.Scheme), Host: strings.Clone(authority.Host)},
 	}
 }
+
+// maxCrossHostHost bounds the host a crossHostTokens record keeps: a DNS
+// name is at most 253 bytes, and an IPv6 literal with a zone and a port
+// far less than this. A longer one is not recorded, so its read gets no
+// token.
+const maxCrossHostHost = 1024
 
 func (g crossHostGrant) matches(key string, req *http.Request) bool {
 	return g.key == sha256.Sum256([]byte(key)) && sameOrigin(g.origin, req.URL) && sameAuthority(g.authority, sentAuthority(req))
@@ -331,6 +340,9 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 	// RoundTrip), and its challenge is answered with the registry's own
 	// credential, so it grants nothing either way.
 	first := firstRequest(req)
+	if len(req.URL.Host) > maxCrossHostHost || len(req.Host) > maxCrossHostHost {
+		return
+	}
 	if first == req || isPingRequest(first) || sameAuthority(first.URL, req.URL) || sameAuthority(first.URL, sentAuthority(req)) {
 		return
 	}

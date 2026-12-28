@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth/dockerauthtest"
@@ -3844,9 +3845,10 @@ func TestRemoteGetRedirectedRegistryToken(t *testing.T) {
 // TestRegistryGuardCrossHostRecordSize has many mirrors each answer a
 // redirected read with a usable challenge, whose realm names an empty port
 // as net/http drops it, and a second, unused one whose realm runs to a
-// megabyte. It checks that every mirror's retry carries its token through,
-// and that the guard keeps a fixed-size record per challenge, none of the
-// realms' bytes.
+// megabyte, each read redirected there by a Location with a megabyte
+// fragment. It checks that every mirror's retry carries its token through,
+// and that the guard keeps a fixed-size record per challenge, sharing no
+// storage with a realm or a Location.
 func TestRegistryGuardCrossHostRecordSize(t *testing.T) {
 	const usable = "https://auth.example:/token"
 	huge := "https://huge.example/token?pad=" + strings.Repeat("a", 1<<20)
@@ -3869,7 +3871,12 @@ func TestRegistryGuardCrossHostRecordSize(t *testing.T) {
 	read := func(target, auth string) error {
 		first := httptest.NewRequest(http.MethodGet, "https://registry.example/v2/imagetest/image/blobs/sha256:0", nil)
 		first.Host = ""
-		r := httptest.NewRequest(http.MethodGet, target, nil)
+		// http.NewRequest, as net/http's redirect does with a Location,
+		// slices the URL's scheme and host out of target.
+		r, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			return err
+		}
 		r.Host = ""
 		r.Response = &http.Response{StatusCode: http.StatusTemporaryRedirect, Request: first}
 		if auth != "" {
@@ -3881,8 +3888,10 @@ func TestRegistryGuardCrossHostRecordSize(t *testing.T) {
 		}
 		return err
 	}
+	var locations []string
 	for i := range maxCrossHostTokens + 8 {
-		mirror := fmt.Sprintf("https://cdn-%d.example/v2/imagetest/image/blobs/sha256:0", i)
+		mirror := fmt.Sprintf("https://cdn-%d.example/v2/imagetest/image/blobs/sha256:0#%s", i, strings.Repeat("f", 1<<20))
+		locations = append(locations, mirror)
 		if err := read(mirror, ""); err != nil {
 			t.Fatalf("mirror %d's unauthenticated read: %v", i, err)
 		}
@@ -3920,11 +3929,27 @@ func TestRegistryGuardCrossHostRecordSize(t *testing.T) {
 		}
 		for _, r := range list {
 			retained += len(r.key) + len(r.origin.String()) + len(r.authority.String())
+			for _, f := range []string{r.origin.Scheme, r.origin.Host, r.authority.Scheme, r.authority.Host} {
+				for _, loc := range locations {
+					if sharesStorage(f, loc) {
+						t.Fatalf("a record's %q shares storage with a %d-byte Location", f, len(loc))
+					}
+				}
+			}
 		}
 	}
 	if retained > 64<<10 {
 		t.Errorf("the guard keeps %d bytes of challenge records, want a fixed size per record", retained)
 	}
+}
+
+// sharesStorage reports whether s's bytes lie within within's.
+func sharesStorage(s, within string) bool {
+	if s == "" || within == "" {
+		return false
+	}
+	p, base := uintptr(unsafe.Pointer(unsafe.StringData(s))), uintptr(unsafe.Pointer(unsafe.StringData(within)))
+	return p >= base && p < base+uintptr(len(within))
 }
 
 // TestRegistryGuardCrossHostToken checks that a redirected request may
