@@ -1840,7 +1840,7 @@ func TestLoadImageRegistryGuard(t *testing.T) {
 // repeats the request target, as an object store's error does, leaves the
 // signature out of both the load's error and its warning: whether it fails
 // with an error status or with a redirect net/http doesn't follow (a 301
-// without a Location).
+// or 307 without a Location).
 func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 	const signature = "placeholder-signature"
 	for _, tc := range []struct {
@@ -1850,6 +1850,7 @@ func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 	}{
 		{name: "error status", status: http.StatusForbidden, wantStatus: "403"},
 		{name: "redirect without Location", status: http.StatusMovedPermanently, wantStatus: "301"},
+		{name: "temporary redirect without Location", status: http.StatusTemporaryRedirect, wantStatus: "307"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
@@ -1907,6 +1908,91 @@ func TestLoadImageRedirectedBlobErrorBody(t *testing.T) {
 				t.Errorf("logs = %q, want the load's warning", logs.String())
 			}
 		})
+	}
+}
+
+// TestLoadImageRedirectedBlobReferer checks that a presigned blob URL that
+// redirects on to another HTTPS host doesn't hand that host its signature:
+// net/http would send it as the Referer of the second redirect.
+func TestLoadImageRedirectedBlobReferer(t *testing.T) {
+	const signature = "placeholder-signature"
+	img := ociImage(t, ggcrv1.Platform{OS: "linux", Architecture: "amd64"})
+	layers, err := img.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := layers[0].Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := layers[0].Compressed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// final serves the layer at an unsigned URL on its own host, and
+	// records every header value it receives.
+	var mu sync.Mutex
+	var finalHeaders []string
+	final := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		for k, vs := range r.Header {
+			for _, v := range vs {
+				finalHeaders = append(finalHeaders, k+": "+v)
+			}
+		}
+		mu.Unlock()
+		_, _ = w.Write(blob)
+	}))
+	t.Cleanup(final.Close)
+	// signed is the presigned URL, on another host, that redirects there.
+	signed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, final.URL+"/"+layer.Hex, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(signed.Close)
+	if signed.Listener.Addr().String() == final.Listener.Addr().String() {
+		t.Fatal("the two hosts share an address")
+	}
+
+	reg := registry.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+layer.String()) {
+			http.Redirect(w, r, signed.URL+"/bucket/"+layer.Hex+"?X-Amz-Credential=placeholder&X-Amz-Signature="+signature, http.StatusTemporaryRedirect)
+			return
+		}
+		reg.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/imagetest/gpu-image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(repo.Tag("latest"), img); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := registryTransport
+	t.Cleanup(func() { registryTransport = orig })
+	registryTransport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // the test's own servers
+
+	d := &fakeDaemon{arch: "amd64", store: classicStore}
+	if err := loadImage(t.Context(), fakeDaemonClient(t, d), repo.Tag("latest"), Registry{}); err != nil {
+		t.Fatalf("loadImage() = %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(finalHeaders) == 0 {
+		t.Fatal("the final host was never read")
+	}
+	for _, h := range finalHeaders {
+		if strings.Contains(h, signature) || strings.Contains(h, "placeholder") {
+			t.Errorf("the final host received %q, want no presigned query in its headers", h)
+		}
 	}
 }
 

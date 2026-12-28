@@ -222,6 +222,10 @@ const maxRedirects = 10
 //     redirects to the registry's own host, so a registry that redirects to
 //     itself would hold the load, and every request of the chain, in memory
 //     for as long as its context lasts.
+//
+// It also sends no request's Referer, and withholds the body of a response
+// that a redirected request with a query got and that did not succeed, as
+// RoundTrip describes: either could carry a presigned blob URL's signature.
 type registryGuard struct{ inner http.RoundTripper }
 
 func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -243,7 +247,17 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if hops >= maxRedirects {
 		return refuse(fmt.Errorf("refusing %s: stopped after %d redirects", guardOrigin(req.URL), maxRedirects))
 	}
-	resp, err := g.inner.RoundTrip(req)
+	// net/http sets Referer on each redirect's request to the URL before
+	// it, query and all, unless that one was HTTPS and this one is not. A
+	// presigned blob URL that redirects on to another host would hand that
+	// host its signature, so no registry request carries a Referer; a
+	// registry has no use for one.
+	out := req
+	if _, ok := req.Header["Referer"]; ok {
+		out = req.Clone(req.Context())
+		out.Header.Del("Referer")
+	}
+	resp, err := g.inner.RoundTrip(out)
 	if err != nil {
 		return resp, err
 	}
