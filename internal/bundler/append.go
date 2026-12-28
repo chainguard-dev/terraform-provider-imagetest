@@ -2,6 +2,7 @@ package bundler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -17,7 +18,37 @@ type MutateOpts struct {
 	ImageMutators []func(base v1.Image) (v1.Image, error)
 }
 
+// mutateAttempts bounds how often Mutate retries after a context error
+// that is not its caller's (see Mutate).
+const mutateAttempts = 3
+
+// Mutate pushes base with opts.ImageMutators applied to each of its images
+// into target, and returns the pushed reference.
+//
+// opts.RemoteOptions usually reuse the provider's shared puller and pusher
+// (remote.Reuse). Those set up each repository's reader and writer, and
+// upload each blob, once for every caller at the same time: when the
+// context of the caller that runs that setup or upload ends, every other
+// caller waiting on it gets the same context error, and the failed reader,
+// writer or upload is dropped. So Mutate tries again, up to mutateAttempts
+// times in all, while its own context is live and the failure is a context
+// error. Every step is idempotent: reads, and pushes by digest.
 func Mutate(ctx context.Context, base name.Reference, target name.Repository, opts MutateOpts) (name.Reference, error) {
+	for attempt := 1; ; attempt++ {
+		ref, err := mutateOnce(ctx, base, target, opts)
+		if err == nil || attempt == mutateAttempts || ctx.Err() != nil || !isContextError(err) {
+			return ref, err
+		}
+	}
+}
+
+// isContextError reports whether err is a context's cancellation or
+// deadline.
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func mutateOnce(ctx context.Context, base name.Reference, target name.Repository, opts MutateOpts) (name.Reference, error) {
 	// A fresh slice: opts.RemoteOptions is the provider's, shared by every
 	// resource it configures, and appending to it in place could overwrite
 	// another bundle's context in spare capacity.
