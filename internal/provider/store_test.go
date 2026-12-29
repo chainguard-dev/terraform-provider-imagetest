@@ -609,12 +609,17 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 		// short error document and its Content-Length: either way the
 		// push reads the layer from its foreign URL.
 		srcDown, shortBlob bool
+		// nondistributable gives the layer a non-distributable media type,
+		// which a push doesn't upload: the pushed manifest must keep the
+		// layer's urls for a reader to get it.
+		nondistributable bool
 	}{
 		{name: "inline data"},
 		{name: "foreign URL", foreign: true},
 		{name: "URL on the registry's origin", foreign: true, sameOrigin: true},
 		{name: "foreign URL with the registry down", foreign: true, srcDown: true},
 		{name: "foreign URL with a short registry blob", foreign: true, shortBlob: true},
+		{name: "non-distributable layer", foreign: true, nondistributable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quiet := registry.Logger(log.New(io.Discard, "", 0))
@@ -699,6 +704,9 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			default:
 				m.Layers[0].Data = data
 			}
+			if tc.nondistributable {
+				m.Layers[0].MediaType = types.OCIRestrictedLayer
+			}
 			raw, err := json.Marshal(m)
 			require.NoError(t, err)
 			mdigest, msize, err := v1.SHA256(bytes.NewReader(raw))
@@ -736,6 +744,28 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			ref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:data")
 			require.NoError(t, err)
 			require.NoError(t, remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...))
+
+			// The pushed manifest keeps the layer's descriptor, urls and data
+			// included, and a reader gets the layer from it.
+			pushed, err := remote.Image(ref, remote.WithContext(t.Context()))
+			require.NoError(t, err)
+			pm, err := pushed.Manifest()
+			require.NoError(t, err)
+			require.Len(t, pm.Layers, 1)
+			want, gotDesc := m.Layers[0], pm.Layers[0]
+			assert.Equal(t, want.MediaType, gotDesc.MediaType)
+			assert.Equal(t, want.Size, gotDesc.Size)
+			assert.Equal(t, want.Digest, gotDesc.Digest)
+			assert.Equal(t, want.Data, gotDesc.Data)
+			assert.Equal(t, want.URLs, gotDesc.URLs)
+			pls, err := pushed.Layers()
+			require.NoError(t, err)
+			prc, err := pls[0].Compressed()
+			require.NoError(t, err)
+			got, err := io.ReadAll(prc)
+			require.NoError(t, err)
+			require.NoError(t, prc.Close())
+			assert.Equal(t, data, got)
 		})
 	}
 }

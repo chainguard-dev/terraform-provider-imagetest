@@ -642,6 +642,15 @@ func (b descBlob) Digest() (v1.Hash, error)            { return b.l.desc.Digest,
 func (b descBlob) Size() (int64, error)                { return b.l.desc.Size, nil }
 func (b descBlob) MediaType() (types.MediaType, error) { return b.l.desc.MediaType, nil }
 
+// Descriptor is the layer's descriptor in the manifest Configure verified,
+// urls and data included, which partial.Descriptor gives a writer (through
+// remote.MountableLayer), so a pushed manifest still names where a
+// non-distributable layer's bytes are.
+func (l *contextLayer) Descriptor() (*v1.Descriptor, error) {
+	d := l.desc
+	return &d, nil
+}
+
 func (l *contextLayer) Compressed() (io.ReadCloser, error) {
 	return l.openBlob()
 }

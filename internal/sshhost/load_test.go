@@ -4299,13 +4299,16 @@ func TestRealmQuery(t *testing.T) {
 	}
 }
 
-// TestGuardTokenRequestByRealm checks that the guard takes a GET as a token
-// exchange only at a realm a Bearer challenge named: a foreign layer's
-// descriptor URL with service in its query keeps its body, and a GET at
-// the challenged realm still gets the token response handling. A 200 at the
-// realm whose body isn't a JSON object, a blob a realm URL also serves, keeps
-// its body: it carries no token.
-func TestGuardTokenRequestByRealm(t *testing.T) {
+// TestGuardTokenRequestByQuery checks that the guard takes any GET with
+// scope or service in its query as a token exchange, whatever realm, if
+// any, a challenge named: a foreign layer's descriptor URL with them keeps
+// its body, as a 200 whose body isn't a JSON object carries no token; a
+// token GET gets the token response handling at the challenged realm and
+// at a realm no discovery named (one whose scheme the client's discovery
+// changed, or one a long-lived client still uses);
+// and a token service's error there doesn't reach the client with the
+// credential it echoes.
+func TestGuardTokenRequestByQuery(t *testing.T) {
 	const blob = "synthetic-layer-bytes"
 	const tokenless = `{"refresh_token":"synthetic-refresh-g1h2"}`
 	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -4319,6 +4322,10 @@ func TestGuardTokenRequestByRealm(t *testing.T) {
 		}
 		if r.URL.Path == "/token" && r.URL.Query().Get("scope") != "blob" {
 			body = tokenless
+		}
+		if r.URL.Query().Get("scope") == "fail" {
+			status = http.StatusUnauthorized
+			body = `{"errors":[{"code":"UNAUTHORIZED","message":"bad credential synthetic-secret-z9y8"}]}`
 		}
 		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	}), crossHost: &crossHostTokens{}}
@@ -4347,5 +4354,11 @@ func TestGuardTokenRequestByRealm(t *testing.T) {
 	}
 	if got := get("https://auth.example/token?scope=blob&service=registry.example"); got != blob {
 		t.Errorf("a blob at the challenged realm = %q, want its body", got)
+	}
+	if got := get("https://auth.other.example/token?scope=repository%3Aa%3Apull&service=other"); got != "{}" {
+		t.Errorf("token GET at a realm no discovery named = %q, want the body replaced (no token in it)", got)
+	}
+	if got := get("https://auth.other.example/token?scope=fail&service=other"); strings.Contains(got, "synthetic-secret-z9y8") {
+		t.Errorf("a token service's error at a realm no discovery named = %q, want the credential withheld", got)
 	}
 }

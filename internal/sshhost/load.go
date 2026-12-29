@@ -289,16 +289,10 @@ func GuardTransport(inner http.RoundTripper) http.RoundTripper {
 // until maxCrossHostTokens newer ones push them out, so a load may make any
 // number of such exchanges, and only one whose retry trails by more than
 // that many others is refused.
-//
-// It also records the realm and service of the challenge each registry's
-// /v2/ discovery answered with, the one go-containerregistry picks
-// (discovered), so a token GET is told from another GET with scope or
-// service in its query (see isTokenRequest).
 type crossHostTokens struct {
 	mu         sync.Mutex
 	challenges []crossHostGrant
 	grants     []crossHostGrant
-	realms     [][sha256.Size]byte
 }
 
 // crossHostGrant is a challenge's exchange URL (challenges) or the token
@@ -387,70 +381,6 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 	}
 }
 
-// discovered records the realm and service of the challenge that resp, a
-// registry's answer to its /v2/ discovery, carries, when it is the Bearer
-// challenge go-containerregistry picks (pickFromMultipleChallenges: the
-// first Basic or Bearer one). Every token GET a registry client sends after
-// a discovery goes to that realm with that service (refreshBasic, from
-// fromChallenge), however long the client lives, while a challenge on any
-// other response changes neither (bearerTransport.RoundTrip keeps its realm;
-// a redirected read's exchange is matched exactly, see challenged). So a
-// realm another registry names, or one a redirected read's challenge names,
-// is never taken for a discovered one.
-func (c *crossHostTokens) discovered(req *http.Request, resp *http.Response) {
-	if c == nil || resp.StatusCode != http.StatusUnauthorized || !isPingRequest(firstRequest(req)) {
-		return
-	}
-	for _, h := range resp.Header.Values("WWW-Authenticate") {
-		scheme, params := parseChallenge(h)
-		if scheme != "basic" && scheme != "bearer" {
-			continue
-		}
-		realm, ok := params["realm"]
-		if scheme != "bearer" || !ok {
-			return
-		}
-		u, ok := exchangeRequestURL(realm)
-		if !ok {
-			return
-		}
-		key := realmKey(u, params["service"])
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if i := slices.Index(c.realms, key); i >= 0 {
-			c.realms = slices.Delete(c.realms, i, i+1)
-		}
-		if len(c.realms) >= maxDiscoveredRealms {
-			c.realms = c.realms[1:]
-		}
-		c.realms = append(c.realms, key)
-		return
-	}
-}
-
-// maxDiscoveredRealms bounds the discovered realms crossHostTokens keeps,
-// past which the oldest is dropped. A discovery records one realm, and a
-// registry's next discovery moves its realm to the end rather than adding
-// one, so only a provider that discovers this many distinct realms forgets
-// one.
-const maxDiscoveredRealms = 4096
-
-// discoveredRealm reports whether u, a GET's URL, is a token GET at a
-// discovered realm: that realm with go-containerregistry's scope and
-// service set in its query (refreshBasic), service the one the
-// discovery's challenge named. The client always asks for at least one
-// scope, its repository's, so a GET with no scope is not one.
-func (c *crossHostTokens) discoveredRealm(u *url.URL) bool {
-	q := u.Query()
-	if !q.Has("scope") || !q.Has("service") {
-		return false
-	}
-	key := realmKey(u, q.Get("service"))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Contains(c.realms, key)
-}
-
 // exchangeChallenged reports whether u is exactly the URL of the token GET
 // go-containerregistry sends for a redirected read's challenge (see
 // challenged).
@@ -464,31 +394,6 @@ func (c *crossHostTokens) exchangeChallenged(u *url.URL) bool {
 		}
 	}
 	return false
-}
-
-// realmKey fingerprints u, a realm or a token GET's URL, without the scope
-// and service go-containerregistry sets in a token GET's query, together
-// with service, so a realm and every exchange at it for that service share
-// one key. A realm can run to megabytes, and only the fingerprint is kept.
-func realmKey(u *url.URL, service string) [sha256.Size]byte {
-	v := u.Query()
-	v.Del("scope")
-	v.Del("service")
-	k := *u
-	k.RawQuery = v.Encode()
-	k.Fragment, k.RawFragment = "", ""
-	return sha256.Sum256([]byte(k.String() + "\x00" + service))
-}
-
-// exchangeRequestURL returns the URL of a token GET at realm, as
-// http.NewRequest parses it (see exchangeURL).
-func exchangeRequestURL(realm string) (*url.URL, bool) {
-	s, ok := exchangeURL(realm, "", "")
-	if !ok {
-		return nil, false
-	}
-	u, err := url.Parse(s)
-	return u, err == nil
 }
 
 // issued grants tok, returned to the token exchange req, to every
@@ -695,7 +600,6 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 	g.crossHost.challenged(req, resp)
-	g.crossHost.discovered(req, resp)
 	// net/http follows a redirect by parsing its Location against the
 	// request's URL, and quotes the raw Location in the error when that
 	// fails. A malformed Location can carry a presigned query too, in a
@@ -936,16 +840,22 @@ func isPingRequest(req *http.Request) bool {
 }
 
 // isTokenRequest reports whether req, or the request a redirect chain
-// began with, is one of go-containerregistry's token exchanges: its OAuth
-// POST (refreshOauth), a form carrying the refresh token, or its GET
-// (refreshBasic), sent to the realm and service a registry's discovery
-// named (crossHostTokens.discovered) or exactly the exchange a redirected
-// read's challenge asks for (crossHostTokens.challenged). A GET with scope
-// or service in its query is not enough: a foreign layer's descriptor URL,
-// which go-containerregistry fetches directly, can carry either, and a
-// realm another registry's challenge names can be any URL. A guard with no
-// crossHost (a test's) records no realm, and takes any GET with scope or
-// service in its query as a token GET.
+// began with, is one of go-containerregistry's token exchanges, or may be
+// one: its OAuth POST (refreshOauth), a form carrying the refresh token;
+// any GET with scope or service in its query, as its GET (refreshBasic)
+// always has; or exactly the exchange a redirected read's challenge asks
+// for (crossHostTokens.challenged).
+//
+// A GET isn't matched to the realms discoveries recorded: the client sends
+// a token GET at its own registry's host with the scheme its discovery
+// settled on, not always the realm's, and it keeps a transport, with its
+// realm, for as long as it lives, past any bound on what the guard keeps.
+// Its registry reads send no query, so a GET with scope or service is a
+// token GET or a URL another party chose: a foreign layer's descriptor URL,
+// which the client fetches directly, can carry either. tokenResponse
+// passes a 200 whose body isn't one JSON value, as no layer is, through
+// whole, so such a layer is still read; an error response from it loses
+// only its body.
 func (g registryGuard) isTokenRequest(req *http.Request) bool {
 	first := req
 	for first.Response != nil && first.Response.Request != nil {
@@ -956,11 +866,10 @@ func (g registryGuard) isTokenRequest(req *http.Request) bool {
 		ct, _, _ := mime.ParseMediaType(first.Header.Get("Content-Type"))
 		return ct == "application/x-www-form-urlencoded"
 	case http.MethodGet:
-		if g.crossHost != nil {
-			return g.crossHost.discoveredRealm(first.URL) || g.crossHost.exchangeChallenged(first.URL)
+		if q := first.URL.Query(); q.Has("scope") || q.Has("service") {
+			return true
 		}
-		q := first.URL.Query()
-		return q.Has("scope") || q.Has("service")
+		return g.crossHost != nil && g.crossHost.exchangeChallenged(first.URL)
 	}
 	return false
 }
