@@ -121,8 +121,9 @@ const userAgent = "terraform-provider-imagetest"
 // It sends plain HTTP only to a loopback address (see registrytransport.New),
 // so bundling, publishing and test image reads never send a registry
 // credential in the clear, and it has the checks a load's reads have
-// (sshhost.GuardTransport): a request body, such as an OAuth token
-// request's refresh token, never follows a redirect to another origin, and
+// (sshhost.GuardTransport): a token exchange's body, an OAuth token
+// request's refresh token say, never follows a redirect to another origin
+// (a blob upload's body may follow a 307 or 308 to an object store), and
 // an error response that can repeat a signed URL's query or a credential
 // has its body withheld.
 var registryTransport = sshhost.GuardTransport(registrytransport.New())
@@ -245,6 +246,11 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get entrypoint index manifest: %w", err)
 	}
+	idigest, err := eidx.Digest()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get entrypoint index digest: %w", err)
+	}
+	index := eref.Context().Digest(idigest.String())
 
 	players := make(map[string][]v1.Layer)
 	for _, m := range emfst.Manifests {
@@ -272,6 +278,16 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 			}
 		}
 
+		// Each layer keeps the index it came from, by digest, so a later read
+		// reopens it as Configure did: through the index, whose descriptor may
+		// carry the child manifest inline (data), and the child's own
+		// descriptor (see contextLayer).
+		for i, l := range fl {
+			if ml, ok := l.(*remote.MountableLayer); ok {
+				fl[i] = &entrypointLayer{MountableLayer: ml, index: index, child: m.Digest}
+			}
+		}
+
 		players[m.Platform.Architecture] = fl
 	}
 
@@ -289,39 +305,54 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 // its digest, diff ID, size and media type, read during Configure, and stays
 // a remote.MountableLayer, so a push to the entrypoint's registry still
 // mounts it instead of uploading it. A read reopens the layer through its
-// image, by manifest digest, so its manifest descriptor's inline data and
-// urls serve it as they did during Configure (see contextLayer).
+// index and image, by digest, so the index descriptor's inline child
+// manifest and the layer descriptor's inline data and urls serve it as they
+// did during Configure (see contextLayer).
 func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option) []v1.Layer {
 	opts := append(slices.Clip(ropts), remote.WithContext(ctx))
 	out := make([]v1.Layer, 0, len(layers))
 	for _, l := range layers {
-		ml, ok := l.(*remote.MountableLayer)
+		el, ok := l.(*entrypointLayer)
 		if !ok {
 			out = append(out, l)
 			continue
 		}
 		out = append(out, &remote.MountableLayer{
-			Layer:     &contextLayer{Layer: ml.Layer, image: ml.Reference, opts: opts},
-			Reference: ml.Reference,
+			Layer:     &contextLayer{Layer: el.Layer, index: el.index, child: el.child, opts: opts},
+			Reference: el.Reference,
 		})
 	}
 	return out
 }
 
+// entrypointLayer is a stored entrypoint layer with the index, by digest,
+// and the child manifest digest it was read through. go-containerregistry
+// mounts only a *remote.MountableLayer, which this embeds but is not, so a
+// push takes the layers from entrypointLayersUnder, which wraps each in one.
+type entrypointLayer struct {
+	*remote.MountableLayer
+	index name.Digest
+	child v1.Hash
+}
+
 // contextLayer is a stored entrypoint layer that opens its blob with opts,
-// which carry the reading resource's context. It reopens image, the
-// entrypoint image it came from by manifest digest, and takes the layer
-// from that image's manifest rather than reading the blob by digest alone
-// (remote.Layer): a layer whose descriptor carries its bytes inline (data)
-// or a urls fallback reads as it did during Configure, from a registry
-// that serves the manifest without hosting the blob too.
+// which carry the reading resource's context. It reopens index, the
+// entrypoint index it came from by digest, takes child from it as Configure
+// did (from the index descriptor's inline data when it has any, so a
+// registry that serves the child only inside the index still works), and
+// takes the layer from that image's manifest rather than reading the blob by
+// digest alone (remote.Layer): a layer whose descriptor carries its bytes
+// inline (data) or a urls fallback reads as it did during Configure, from a
+// registry that serves the manifest without hosting the blob too. The index
+// is read by digest, so the bytes are the ones Configure verified.
 //
 // The layer is opened once and kept: go-containerregistry reads it again
 // for a retry or a redirected upload (GetBody), and the reads run under the
 // same resource's context.
 type contextLayer struct {
 	v1.Layer
-	image name.Reference
+	index name.Digest
+	child v1.Hash
 	opts  []remote.Option
 
 	once   sync.Once
@@ -336,7 +367,12 @@ func (l *contextLayer) open() (v1.Layer, error) {
 			l.err = err
 			return
 		}
-		img, err := remote.Image(l.image, l.opts...)
+		idx, err := remote.Index(l.index, l.opts...)
+		if err != nil {
+			l.err = err
+			return
+		}
+		img, err := idx.Image(l.child)
 		if err != nil {
 			l.err = err
 			return

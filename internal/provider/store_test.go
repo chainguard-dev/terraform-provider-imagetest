@@ -506,14 +506,22 @@ func (m rawManifest) MediaType() (types.MediaType, error) { return m.mt, nil }
 // with an entrypoint layer whose manifest descriptor carries its bytes
 // inline (data), from a registry that serves the manifest but not the blob.
 // Configure reads the layer from its descriptor, so the push after Configure
-// must too, rather than fetch the blob by digest.
+// must too, rather than fetch the blob by digest. The index carries the
+// child manifest inline too, and the registry doesn't serve it by digest:
+// the push must take the child from the index as Configure did.
 func TestEntrypointLayersDescriptorData(t *testing.T) {
 	quiet := registry.Logger(log.New(io.Discard, "", 0))
-	var hidden atomic.Pointer[string]
+	var hidden, hiddenManifest atomic.Pointer[string]
 	hidden.Store(new(string))
+	hiddenManifest.Store(new(string))
 	reg := registry.New(quiet)
 	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h := *hidden.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/blobs/"+h) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		// The child manifest is served only inside the index.
+		if h := *hiddenManifest.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/manifests/"+h) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -551,7 +559,7 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 		SchemaVersion: 2,
 		MediaType:     types.OCIImageIndex,
 		Manifests: []v1.Descriptor{{
-			MediaType: types.OCIManifestSchema1, Digest: mdigest, Size: msize,
+			MediaType: types.OCIManifestSchema1, Digest: mdigest, Size: msize, Data: raw,
 			Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
 		}},
 	})
@@ -559,6 +567,8 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 	require.NoError(t, remote.Put(repo.Tag("latest"), rawManifest{idx, types.OCIImageIndex}))
 	h := m.Layers[0].Digest.String()
 	hidden.Store(&h)
+	md := mdigest.String()
+	hiddenManifest.Store(&md)
 	t.Setenv("IMAGETEST_ENTRYPOINT_REF", repo.Tag("latest").String())
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -567,7 +577,7 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 	cancel()
 	stored := store.entrypointLayers["amd64"]
 	require.Len(t, stored, 1)
-	require.IsType(t, &remote.MountableLayer{}, stored[0], "the stored layer should be a remote one, which entrypointLayersUnder reopens")
+	require.IsType(t, &entrypointLayer{}, stored[0], "the stored layer should be a remote one, which entrypointLayersUnder reopens")
 
 	out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts)...)
 	require.NoError(t, err)
@@ -679,69 +689,108 @@ func TestRegistryOptionsWithholdSignedUploadError(t *testing.T) {
 // allows. The layer must follow the redirect there (only a token request's
 // body is held to its origin), and the push must succeed.
 func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
-	var (
-		mu       sync.Mutex
-		uploaded = map[string][]byte{}
-		srv      *httptest.Server
-	)
-	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPatch || r.URL.Query().Get("X-Amz-Signature") == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if r.Header.Get("Authorization") != "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		id := strings.TrimPrefix(r.URL.Path, "/bucket/")
-		mu.Lock()
-		uploaded[id] = append(uploaded[id], b...)
-		mu.Unlock()
-		w.Header().Set("Location", srv.URL+"/upload/"+id)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(storage.Close)
-	var next atomic.Int32
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/v2/":
-		case r.Method == http.MethodHead:
-			w.WriteHeader(http.StatusNotFound)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
-			w.Header().Set("Location", fmt.Sprintf("/upload/%d", next.Add(1)))
-			w.WriteHeader(http.StatusAccepted)
-		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/upload/"):
-			http.Redirect(w, r, storage.URL+"/bucket/"+strings.TrimPrefix(r.URL.Path, "/upload/")+"?X-Amz-Signature=synthetic", http.StatusTemporaryRedirect)
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/upload/"):
-			mu.Lock()
-			b := uploaded[strings.TrimPrefix(r.URL.Path, "/upload/")]
-			mu.Unlock()
-			if got := fmt.Sprintf("sha256:%x", sha256.Sum256(b)); got != r.URL.Query().Get("digest") {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/"):
-			w.WriteHeader(http.StatusCreated)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
+	for _, tc := range []struct {
+		name string
+		// failFirst has the object store answer the first PATCH 400 with
+		// BLOB_UPLOAD_INVALID, a code go-containerregistry restarts the
+		// upload on.
+		failFirst bool
+		// signed has the upload start at a URL with a query, and the
+		// registry's 307 to the object store cut its body short.
+		signed bool
+	}{
+		{name: "redirected"},
+		{name: "a temporary upload error restarts it", failFirst: true},
+		{name: "a signed start, its redirect's body cut short", signed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				uploaded = map[string][]byte{}
+				srv      *httptest.Server
+				failed   atomic.Bool
+			)
+			storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPatch || r.URL.Query().Get("X-Amz-Signature") == "" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if r.Header.Get("Authorization") != "" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if tc.failFirst && failed.CompareAndSwap(false, true) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"errors":[{"code":"BLOB_UPLOAD_INVALID","message":"upload expired at `+r.URL.String()+`"}]}`)
+					return
+				}
+				id := strings.TrimPrefix(r.URL.Path, "/bucket/")
+				mu.Lock()
+				uploaded[id] = append(uploaded[id], b...)
+				mu.Unlock()
+				w.Header().Set("Location", srv.URL+"/upload/"+id)
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			t.Cleanup(storage.Close)
+			var next atomic.Int32
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v2/":
+				case r.Method == http.MethodHead:
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
+					loc := fmt.Sprintf("/upload/%d", next.Add(1))
+					if tc.signed {
+						loc += "?sig=synthetic"
+					}
+					w.Header().Set("Location", loc)
+					w.WriteHeader(http.StatusAccepted)
+				case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/upload/"):
+					w.Header().Set("Location", storage.URL+"/bucket/"+strings.TrimPrefix(r.URL.Path, "/upload/")+"?X-Amz-Signature=synthetic")
+					if tc.signed {
+						// Promise more body than is sent: reading it fails.
+						w.Header().Set("Content-Length", "64")
+						w.WriteHeader(http.StatusTemporaryRedirect)
+						_, _ = io.WriteString(w, "short")
+						return
+					}
+					w.WriteHeader(http.StatusTemporaryRedirect)
+				case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/upload/"):
+					mu.Lock()
+					b := uploaded[strings.TrimPrefix(r.URL.Path, "/upload/")]
+					mu.Unlock()
+					if got := fmt.Sprintf("sha256:%x", sha256.Sum256(b)); got != r.URL.Query().Get("digest") {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+				case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/"):
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
 
-	ref, err := name.ParseReference(strings.TrimPrefix(srv.URL, "http://") + "/tests:latest")
-	require.NoError(t, err)
-	img, err := mutate.AppendLayers(empty.Image, tarLayer(t, "a"))
-	require.NoError(t, err)
-	require.NoError(t, remote.Write(ref, img, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...))
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Len(t, uploaded, 2, "the layer and config should both reach the object store")
+			ref, err := name.ParseReference(strings.TrimPrefix(srv.URL, "http://") + "/tests:latest")
+			require.NoError(t, err)
+			img, err := mutate.AppendLayers(empty.Image, tarLayer(t, "a"))
+			require.NoError(t, err)
+			require.NoError(t, remote.Write(ref, img, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...))
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Len(t, uploaded, 2, "the layer and config should both reach the object store")
+			if tc.failFirst {
+				assert.True(t, failed.Load(), "the first upload should have failed and been restarted")
+			}
+		})
+	}
 }
 
 // TestRegistryOptionsTokenRealmCollisions reads through the shared registry
@@ -752,7 +801,18 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 // the token response handling, so both reads keep their bodies.
 func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	quiet := registry.Logger(log.New(io.Discard, "", 0))
-	other := httptest.NewServer(registry.New(quiet))
+	// The other registry never serves the foreign layer below: it is read
+	// from its descriptor's URL.
+	var foreignBlob atomic.Pointer[string]
+	foreignBlob.Store(new(string))
+	otherReg := registry.New(quiet)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := *foreignBlob.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/blobs/"+h) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		otherReg.ServeHTTP(w, r)
+	}))
 	t.Cleanup(other.Close)
 	// Realms are named by host: go-containerregistry refuses a realm on a
 	// loopback IP literal other than the registry's (validateRealmURL).
@@ -761,12 +821,29 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	opts := append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))
 
 	const layerBytes = "synthetic-foreign-layer"
+	// A real foreign layer too, whose descriptor names it by a URL with both
+	// service and scope in its query, as a token GET has.
+	foreign := tarLayer(t, "base/", "base/file")
+	foreignDigest, err := foreign.Digest()
+	require.NoError(t, err)
+	fd := foreignDigest.String()
+	foreignBlob.Store(&fd)
+	frc, err := foreign.Compressed()
+	require.NoError(t, err)
+	foreignBytes, err := io.ReadAll(frc)
+	require.NoError(t, err)
+	require.NoError(t, frc.Close())
 	layers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/foreign.tar.gz" {
+			_, _ = w.Write(foreignBytes)
+			return
+		}
 		_, _ = io.WriteString(w, layerBytes)
 	}))
 	t.Cleanup(layers.Close)
 	layersURL := localhostURL(layers.URL)
 	layerURL := layersURL + "/base.tar.gz?service=registry"
+	foreignURL := layersURL + "/foreign.tar.gz?service=registry&scope=blob.read"
 
 	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64"})
 	require.NoError(t, err)
@@ -784,11 +861,29 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	t.Cleanup(hostile.Close)
 	href, err := name.ParseReference(strings.TrimPrefix(hostile.URL, "http://") + "/a:latest")
 	require.NoError(t, err)
-	for _, u := range []string{manifestURL, layersURL + "/base.tar.gz"} {
+	for _, u := range []string{manifestURL, layersURL + "/base.tar.gz", layersURL + "/foreign.tar.gz"} {
 		realm.Store(&u)
 		_, err := remote.Get(href, opts...)
-		require.ErrorContains(t, err, "no token", "the hostile registry's exchange at %s should reach the realm and fail", u)
+		require.Error(t, err, "the hostile registry's exchange at %s should reach the realm and fail", u)
 	}
+
+	// The image with the foreign layer, its blob on no registry: the pull reads
+	// it from its descriptor's URL, which matches the last discovered realm.
+	fimg, err := mutate.Append(img, mutate.Addendum{Layer: foreign, URLs: []string{foreignURL}, MediaType: types.DockerForeignLayer})
+	require.NoError(t, err)
+	fref, err := name.ParseReference(host + "/f:latest")
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(fref, fimg, opts...))
+	fgot, err := remote.Image(fref, opts...)
+	require.NoError(t, err)
+	fl, err := fgot.LayerByDigest(foreignDigest)
+	require.NoError(t, err)
+	flrc, err := fl.Compressed()
+	require.NoError(t, err)
+	fread, err := io.ReadAll(flrc)
+	require.NoError(t, err, "the foreign layer read from its URL should pass its digest check")
+	require.NoError(t, flrc.Close())
+	assert.Equal(t, foreignBytes, fread, "the foreign layer should keep its body")
 
 	got, err := remote.Image(oref, opts...)
 	require.NoError(t, err, "the other registry's manifest should keep its body")

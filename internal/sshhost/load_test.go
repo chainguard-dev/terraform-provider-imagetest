@@ -4298,9 +4298,12 @@ func TestRealmQuery(t *testing.T) {
 // TestGuardTokenRequestByRealm checks that the guard takes a GET as a token
 // exchange only at a realm a Bearer challenge named: a foreign layer's
 // descriptor URL with service in its query keeps its body, and a GET at
-// the challenged realm still gets the token response handling.
+// the challenged realm still gets the token response handling. A 200 at the
+// realm whose body isn't a JSON object, a blob a realm URL also serves, keeps
+// its body: it carries no token.
 func TestGuardTokenRequestByRealm(t *testing.T) {
 	const blob = "synthetic-layer-bytes"
+	const tokenless = `{"refresh_token":"synthetic-refresh-g1h2"}`
 	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		h := http.Header{}
 		body := blob
@@ -4309,6 +4312,9 @@ func TestGuardTokenRequestByRealm(t *testing.T) {
 			status = http.StatusUnauthorized
 			h.Set("WWW-Authenticate", `Bearer realm="https://auth.example/token",service="registry.example"`)
 			body = ""
+		}
+		if r.URL.Path == "/token" && r.URL.Query().Get("scope") != "blob" {
+			body = tokenless
 		}
 		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	}), crossHost: &crossHostTokens{}}
@@ -4334,5 +4340,8 @@ func TestGuardTokenRequestByRealm(t *testing.T) {
 	}
 	if got := get("https://auth.example/token?scope=repository%3Aa%3Apull&service=registry.example"); got != "{}" {
 		t.Errorf("token GET at the challenged realm = %q, want the body replaced (no token in it)", got)
+	}
+	if got := get("https://auth.example/token?scope=blob&service=registry.example"); got != blob {
+		t.Errorf("a blob at the challenged realm = %q, want its body", got)
 	}
 }

@@ -234,7 +234,9 @@ const maxRedirects = 10
 //     itself would hold the load, and every request of the chain, in memory
 //     for as long as its context lasts. The response offering that redirect
 //     is refused, so no client's redirect check quotes its Location.
-//   - A redirect that would resend a request's body to another origin.
+//   - A redirect that would resend a token exchange's body, an OAuth
+//     refresh token say, to another origin. A blob upload's body may follow a
+//     307 or 308 to an object store, as the distribution spec allows.
 //
 // It also sends no request's Referer, and withholds the body of a non-200
 // response to a request whose query the registry client didn't set alone,
@@ -762,9 +764,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if g.isTokenRequest(req) {
 		return tokenResponse(req, resp, g.crossHost)
 	}
-	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || g.realmQuery(req)) {
-		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
-	} else if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(req.Method, resp.StatusCode) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(req.Method, resp.StatusCode) {
 		// A push's upload goes to the Location the registry's upload
 		// initiation answered with (go-containerregistry's PATCH and
 		// commit PUT, each a fresh request), which can be a signed object
@@ -772,8 +772,14 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		// doesn't accept reaches its error with the body, a 200 from a
 		// storage gateway to the commit PUT or a 3xx without a Location
 		// say, so each keeps only its registry error codes, DENIED say
-		// (see withheldErrorCodes).
+		// (see withheldErrorCodes). This comes before the read rule below,
+		// a redirected write included: go-containerregistry restarts an
+		// upload on a temporary code, BLOB_UPLOAD_INVALID say, and fails a
+		// bare status for good.
 		return writeErrorResponse(req, resp)
+	}
+	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || g.realmQuery(req)) {
+		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
 	}
 	if !g.anyManifestSize && resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
 		return limitManifest(req, resp)
@@ -955,12 +961,30 @@ const maxTokenResponseBytes = 1 << 20
 //
 // A token is offered to crossHost, which grants it to a redirected
 // request's retry when it answers that request's challenge (issued).
+//
+// A 200 whose body isn't a JSON object passes unchanged, unread past its
+// first bytes, whatever its size: it carries no token, and
+// go-containerregistry's decoding error for it quotes at most one
+// character. isTokenRequest tells a token GET by its URL alone, and a
+// registry can name a URL as its realm that also serves a blob, a foreign
+// layer's say, with scope and service in its query; that blob's bytes
+// reach the client whole.
 func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostTokens) (*http.Response, error) {
 	// A redirect net/http follows, its Location already checked: the body
 	// is discarded unread, so it is replaced unread, whatever its size.
 	if isFollowedRedirect(resp.StatusCode) && resp.Header.Get("Location") != "" {
 		replaceBody(resp, withheldTokenBody, "text/plain; charset=utf-8")
 		return resp, nil
+	}
+	if resp.StatusCode == http.StatusOK {
+		br := bufio.NewReaderSize(resp.Body, tokenSniffBytes)
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{br, resp.Body}
+		if !startsJSONObject(br) {
+			return resp, nil
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
 	_ = resp.Body.Close()
@@ -985,6 +1009,27 @@ func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostT
 	crossHost.issued(req, tok)
 	replaceBody(resp, string(raw), resp.Header.Get("Content-Type"))
 	return resp, nil
+}
+
+// tokenSniffBytes bounds the leading whitespace startsJSONObject skips.
+const tokenSniffBytes = 4096
+
+// startsJSONObject reports whether br's first byte after JSON whitespace,
+// within tokenSniffBytes, is '{', reading nothing from br (it peeks). A body
+// that is empty, or all whitespace that far, counts as one, so tokenResponse
+// still reads and replaces it.
+func startsJSONObject(br *bufio.Reader) bool {
+	// Peek returns what it could read on a short body, with its error.
+	b, _ := br.Peek(tokenSniffBytes)
+	for _, c := range b {
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			return c == '{'
+		}
+	}
+	return true
 }
 
 // anonymousExchange reports whether req, a token request, and every request
@@ -1052,6 +1097,13 @@ const withheldUploadBody = "(response body withheld: the upload URL has a query,
 // writeErrorResponse returns resp, an error answering req, a write to a URL
 // with a query, with its body reduced to its registry error codes.
 func writeErrorResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+	// A redirect net/http follows, its Location already checked: the body
+	// is discarded unread, so it is replaced unread, and a short or slow
+	// one doesn't stop the client following it.
+	if isFollowedRedirect(resp.StatusCode) && resp.Header.Get("Location") != "" {
+		replaceBody(resp, withheldUploadBody, "text/plain; charset=utf-8")
+		return resp, nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
 	_ = resp.Body.Close()
 	if err != nil {
