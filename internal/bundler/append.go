@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -43,10 +44,16 @@ func Mutate(ctx context.Context, base name.Reference, target name.Repository, op
 }
 
 // isContextError reports whether err is a context's cancellation or
-// deadline.
+// deadline. A network timeout (a dial, TLS handshake or response header
+// timeout) also matches context.DeadlineExceeded with errors.Is, but is no
+// context's error and is not retried, so the deadline is matched by its
+// type: the error a context gives once its deadline passes.
 func isContextError(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return errors.Is(err, context.Canceled) || errors.As(err, reflect.New(deadlineType).Interface())
 }
+
+// deadlineType is the type of context.DeadlineExceeded, which is unexported.
+var deadlineType = reflect.TypeOf(context.DeadlineExceeded)
 
 func mutateOnce(ctx context.Context, base name.Reference, target name.Repository, opts MutateOpts) (name.Reference, error) {
 	// A fresh slice: opts.RemoteOptions is the provider's, shared by every

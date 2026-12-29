@@ -3,8 +3,11 @@ package bundler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -160,5 +163,33 @@ func TestMutateSharedPullerCancel(t *testing.T) {
 	}
 	if okErr != nil {
 		t.Fatalf("bundle with a live context failed with the other bundle's cancellation: %v", okErr)
+	}
+}
+
+// timeoutError is a network timeout as net and net/http report one: it
+// matches context.DeadlineExceeded with errors.Is, but no context ended.
+type timeoutError struct{}
+
+func (timeoutError) Error() string        { return "i/o timeout" }
+func (timeoutError) Timeout() bool        { return true }
+func (timeoutError) Is(target error) bool { return target == context.DeadlineExceeded }
+
+func TestIsContextError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"cancellation", &url.Error{Op: "Get", URL: "https://r.example/v2/", Err: context.Canceled}, true},
+		{"deadline", fmt.Errorf("failed to get image: %w", &url.Error{Op: "Get", URL: "https://r.example/v2/", Err: context.DeadlineExceeded}), true},
+		{"network timeout", &url.Error{Op: "Get", URL: "https://r.example/v2/", Err: &net.OpError{Op: "dial", Net: "tcp", Err: timeoutError{}}}, false},
+		{"other", errors.New("unauthorized"), false},
+	} {
+		if !errors.Is(tc.err, context.DeadlineExceeded) && tc.name == "network timeout" {
+			t.Fatal("the network timeout must match context.DeadlineExceeded with errors.Is, as net's does")
+		}
+		if got := isContextError(tc.err); got != tc.want {
+			t.Errorf("isContextError(%s) = %t, want %t", tc.name, got, tc.want)
+		}
 	}
 }

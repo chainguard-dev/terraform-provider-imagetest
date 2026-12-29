@@ -4266,3 +4266,31 @@ func TestIsLoopback(t *testing.T) {
 		}
 	}
 }
+
+// TestRealmQuery checks which requests' queries the guard treats as not
+// the registry client's, whose error bodies it then withholds: a token
+// request's realm query is, a push's own queries are not.
+func TestRealmQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, url, contentType string
+		want                           bool
+	}{
+		{"read", http.MethodGet, "https://r.example/v2/a/manifests/latest", "", false},
+		{"token GET", http.MethodGet, "https://auth.example/token?scope=repository:a:pull&service=r", "", false},
+		{"token GET with a realm query", http.MethodGet, "https://auth.example/token?sig=s&scope=repository:a:pull", "", true},
+		{"OAuth token POST with a realm query", http.MethodPost, "https://auth.example/token?sig=s", "application/x-www-form-urlencoded", true},
+		{"blob mount", http.MethodPost, "https://r.example/v2/a/blobs/uploads/?mount=sha256:00&from=b", "", false},
+		{"upload commit", http.MethodPut, "https://r.example/v2/a/blobs/uploads/u?_state=x&digest=sha256:00", "application/octet-stream", false},
+	} {
+		req, err := http.NewRequest(tc.method, tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.contentType != "" {
+			req.Header.Set("Content-Type", tc.contentType)
+		}
+		if got := realmQuery(req); got != tc.want {
+			t.Errorf("realmQuery(%s) = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}

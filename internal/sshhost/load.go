@@ -923,11 +923,14 @@ const withheldBody = "(response body withheld: the request's URL has a query the
 // has a query that go-containerregistry didn't build: its registry reads
 // send none, and its token GET (refreshBasic) sets only scope and service
 // over the realm's own query. Its OAuth token POST (refreshOauth) sends the
-// realm URL as the challenge gave it, so any query on a request other than
-// a GET or HEAD is the realm's.
+// realm URL as the challenge gave it, so the query of a token request
+// other than a GET is the realm's. The client's other writes carry only
+// queries it set (a blob mount's mount and from, an upload commit's
+// digest) or the registry's own upload Location (_state, say), whose
+// error bodies, a DENIED code say, are the registry's diagnostics.
 func realmQuery(req *http.Request) bool {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return req.URL.RawQuery != ""
+		return req.URL.RawQuery != "" && isTokenRequest(req)
 	}
 	for k := range req.URL.Query() {
 		if k != "scope" && k != "service" {
