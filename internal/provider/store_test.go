@@ -495,7 +495,7 @@ func TestEntrypointLayersOutliveConfigure(t *testing.T) {
 		return remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...)
 	}
 	require.ErrorIs(t, push(stored, "stored"), context.Canceled, "the stored layers should read under Configure's ended context")
-	require.NoError(t, push(entrypointLayersUnder(t.Context(), stored, store.ropts, store.keychain), "under"))
+	require.NoError(t, push(entrypointLayersUnder(t.Context(), stored, store.keychain), "under"))
 }
 
 // TestEntrypointLayersWithoutTheirIndex is TestEntrypointLayersOutliveConfigure
@@ -570,7 +570,7 @@ func TestEntrypointLayersWithoutTheirIndex(t *testing.T) {
 			require.Len(t, stored, 1)
 			pruned.Store(true)
 
-			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts, store.keychain)...)
+			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.keychain)...)
 			require.NoError(t, err)
 			dref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:pruned")
 			require.NoError(t, err)
@@ -604,21 +604,32 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 		// sameOrigin puts the URL on the entrypoint's registry, which
 		// serves it only with the registry's credentials.
 		sameOrigin bool
+		// After Configure, the registry is down (every request, its /v2/
+		// handshake too, gets a 503), or serves the blob as a 200 with a
+		// short error document and its Content-Length: either way the
+		// push reads the layer from its foreign URL.
+		srcDown, shortBlob bool
 	}{
 		{name: "inline data"},
 		{name: "foreign URL", foreign: true},
 		{name: "URL on the registry's origin", foreign: true, sameOrigin: true},
+		{name: "foreign URL with the registry down", foreign: true, srcDown: true},
+		{name: "foreign URL with a short registry blob", foreign: true, shortBlob: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quiet := registry.Logger(log.New(io.Discard, "", 0))
 			var hidden, hiddenManifest atomic.Pointer[string]
 			hidden.Store(new(string))
 			hiddenManifest.Store(new(string))
-			var pruned atomic.Bool
+			var pruned, down, short atomic.Bool
 			reg := registry.New(quiet)
 			var data []byte
 			// The registry, private: every request needs its credentials.
 			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if down.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 				if u, p, ok := r.BasicAuth(); !ok || u != user || p != pass {
 					w.Header().Set("WWW-Authenticate", `Basic realm="entrypoint"`)
 					w.WriteHeader(http.StatusUnauthorized)
@@ -629,6 +640,10 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 					return
 				}
 				if h := *hidden.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/blobs/"+h) {
+					if short.Load() {
+						_, _ = w.Write([]byte("gateway error"))
+						return
+					}
 					w.WriteHeader(http.StatusNotFound)
 					return
 				}
@@ -713,8 +728,12 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			require.Len(t, stored, 1)
 			require.IsType(t, &entrypointLayer{}, stored[0], "the stored layer should be a remote one, which entrypointLayersUnder reopens")
 			pruned.Store(true)
+			down.Store(tc.srcDown)
+			short.Store(tc.shortBlob)
+			down.Store(tc.srcDown)
+			short.Store(tc.shortBlob)
 
-			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts, store.keychain)...)
+			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.keychain)...)
 			require.NoError(t, err)
 			ref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:data")
 			require.NoError(t, err)
@@ -762,7 +781,6 @@ func TestContextLayerHoldsTheRegistryBlobToItsSize(t *testing.T) {
 		repo: repo,
 		desc: v1.Descriptor{MediaType: types.OCILayer, Digest: d, Size: size},
 		ctx:  t.Context(),
-		opts: []remote.Option{remote.WithContext(t.Context())},
 		kc:   authn.NewMultiKeychain(),
 	}
 	rc, err := l.openBlob()

@@ -322,8 +322,7 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 // a remote.MountableLayer, so a push to the entrypoint's registry still
 // mounts it instead of uploading it. A read opens the bytes from the layer's
 // descriptor in the manifest Configure verified (see contextLayer).
-func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option, kc authn.Keychain) []v1.Layer {
-	opts := append(slices.Clip(ropts), remote.WithContext(ctx))
+func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, kc authn.Keychain) []v1.Layer {
 	out := make([]v1.Layer, 0, len(layers))
 	for _, l := range layers {
 		el, ok := l.(*entrypointLayer)
@@ -332,7 +331,7 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 			continue
 		}
 		out = append(out, &remote.MountableLayer{
-			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, ctx: ctx, opts: opts, kc: kc},
+			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, ctx: ctx, kc: kc},
 			Reference: el.Reference,
 		})
 	}
@@ -349,7 +348,7 @@ type entrypointLayer struct {
 }
 
 // contextLayer is a stored entrypoint layer that opens its blob under ctx,
-// the reading resource's context (opts carry it too), from desc, its
+// the reading resource's context, from desc, its
 // descriptor in the manifest Configure verified, as go-containerregistry
 // opened it then:
 //   - bytes the descriptor carries inline (data), checked against its
@@ -370,11 +369,18 @@ type contextLayer struct {
 	repo name.Repository
 	desc v1.Descriptor
 	ctx  context.Context
-	opts []remote.Option
 	kc   authn.Keychain
 }
 
 // openBlob opens the layer's compressed bytes, verified against desc.
+//
+// Each source gets the transport go-containerregistry reads it with during
+// Configure: the registry's blob, and a descriptor URL on the registry's
+// origin, with repo's credentials (registryAuthTransport, which a failed
+// handshake fails); a URL on any other origin with none
+// (anonymousTransport), so a registry that is down or refuses the
+// handshake doesn't stop a URL on an object store that can still serve the
+// bytes.
 func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 	d := l.desc
 	if d.Data != nil {
@@ -383,27 +389,38 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 		}
 		return io.NopCloser(bytes.NewReader(d.Data)), nil
 	}
-	rl, err := remote.Layer(l.repo.Digest(d.Digest.String()), l.opts...)
-	if err != nil {
-		return nil, err
+	var (
+		authRT   http.RoundTripper
+		authErr  error
+		authDone bool
+	)
+	auth := func() (http.RoundTripper, error) {
+		if !authDone {
+			authRT, authErr = l.registryAuthTransport()
+			authDone = true
+		}
+		return authRT, authErr
 	}
-	// go-containerregistry opens a layer by digest with no expected size,
-	// so a chunked response could stream on past it; the descriptor's
-	// holds it.
-	rc, err := rl.Compressed()
-	if err == nil {
-		return newVerifiedBlob(rc, rc, d, "the registry")
-	}
-	if len(d.URLs) == 0 {
-		return nil, err
-	}
-	errs := []error{err}
-	rt, err := l.registryAuthTransport()
-	if err != nil {
-		return nil, errors.Join(append(errs, err)...)
+	var errs []error
+	if rt, err := auth(); err != nil {
+		errs = append(errs, err)
+	} else {
+		rc, err := l.openRegistryBlob(rt)
+		if err == nil {
+			return rc, nil
+		}
+		errs = append(errs, err)
 	}
 	insecure := l.repo.Scheme() == "http"
 	for _, u := range d.URLs {
+		rt := anonymousTransport
+		if l.sameOrigin(u) {
+			var err error
+			if rt, err = auth(); err != nil {
+				// Already in errs, from the registry read.
+				continue
+			}
+		}
 		rc, err := openForeignLayer(l.ctx, rt, u, d, insecure)
 		if err == nil {
 			return rc, nil
@@ -413,7 +430,55 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 	return nil, errors.Join(errs...)
 }
 
-// registryAuthTransport is registryTransport with repo's pull credentials
+// anonymousTransport carries a request for a descriptor URL on an origin
+// other than the layer's registry: registryTransport with the provider's
+// user agent and no credentials.
+var anonymousTransport = transport.NewUserAgent(registryTransport, userAgent)
+
+// sameOrigin reports whether rawURL is on repo's registry origin (scheme
+// and host), the one go-containerregistry's transport sends repo's
+// credentials to. An unparsable URL isn't; openForeignLayer reports it.
+func (l *contextLayer) sameOrigin(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == l.repo.Scheme() && strings.EqualFold(u.Host, l.repo.RegistryStr())
+}
+
+// openRegistryBlob opens the layer's blob from repo by its digest through
+// rt, as go-containerregistry's fetcher does, and holds the response to the
+// descriptor: a 200 whose Content-Length, when the registry sends one, is
+// the descriptor's size, so a short error document served with a 200 fails
+// here and the descriptor's urls are tried; and bytes, chunked ones too,
+// that match its size and digest (verifiedBlob).
+func (l *contextLayer) openRegistryBlob(rt http.RoundTripper) (io.ReadCloser, error) {
+	d := l.desc
+	u := url.URL{
+		Scheme: l.repo.Scheme(),
+		Host:   l.repo.RegistryStr(),
+		Path:   fmt.Sprintf("/v2/%s/blobs/%s", l.repo.RepositoryStr(), d.Digest),
+	}
+	req, err := http.NewRequestWithContext(l.ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint layer %s from %s: %w", d.Digest, l.repo.RegistryStr(), err)
+	}
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	if err != nil {
+		return nil, registrytransport.RedactURLQueries(fmt.Errorf("entrypoint layer %s from %s: %w", d.Digest, l.repo.RegistryStr(), err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, l.repo.RegistryStr(), resp.Status)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != d.Size {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("entrypoint layer %s from %s: Content-Length %d, not %d", d.Digest, l.repo.RegistryStr(), resp.ContentLength, d.Size)
+	}
+	return newVerifiedBlob(resp.Body, resp.Body, d, "the registry")
+}
+
+// registryAuthTransport is anonymousTransport with repo's pull credentials
 // from kc, which go-containerregistry's transport sends only on a request
 // to repo's registry, the one a descriptor URL on that origin is read with
 // during Configure (remote.fetcher.fetchForeignBlobURL).
@@ -422,7 +487,7 @@ func (l *contextLayer) registryAuthTransport() (http.RoundTripper, error) {
 	if err != nil {
 		return nil, fmt.Errorf("entrypoint layer %s: resolving credentials for %s: %w", l.desc.Digest, l.repo.RegistryStr(), err)
 	}
-	rt, err := transport.NewWithContext(l.ctx, l.repo.Registry, auth, registryTransport, []string{l.repo.Scope(transport.PullScope)})
+	rt, err := transport.NewWithContext(l.ctx, l.repo.Registry, auth, anonymousTransport, []string{l.repo.Scope(transport.PullScope)})
 	if err != nil {
 		return nil, registrytransport.RedactURLQueries(fmt.Errorf("entrypoint layer %s: authenticating to %s: %w", l.desc.Digest, l.repo.RegistryStr(), err))
 	}
