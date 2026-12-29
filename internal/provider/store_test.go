@@ -462,8 +462,8 @@ func TestEntrypointLayersOutliveConfigure(t *testing.T) {
 	img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
 	require.NoError(t, err)
 	idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
-		Add:        img,
-		Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}},
+		Add:      img,
+		Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
 	})
 	eref, err := name.ParseReference(strings.TrimPrefix(src.URL, "http://") + "/entrypoint:latest")
 	require.NoError(t, err)

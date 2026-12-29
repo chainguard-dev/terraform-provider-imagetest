@@ -207,7 +207,7 @@ func waitForReaderInit(t *testing.T, n int) {
 	for {
 		k := runtime.Stack(buf, true)
 		got := 0
-		for _, g := range strings.Split(string(buf[:k]), "\n\n") {
+		for g := range strings.SplitSeq(string(buf[:k]), "\n\n") {
 			if strings.Contains(g, "remote.(*reader).init(") {
 				got++
 			}
