@@ -13,6 +13,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
@@ -314,22 +315,35 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 // (remote.Layer): a layer whose descriptor carries its bytes inline (data)
 // or a urls fallback reads as it did during Configure, from a registry
 // that serves the manifest without hosting the blob too.
+//
+// The layer is opened once and kept: go-containerregistry reads it again
+// for a retry or a redirected upload (GetBody), and the reads run under the
+// same resource's context.
 type contextLayer struct {
 	v1.Layer
 	image name.Reference
 	opts  []remote.Option
+
+	once   sync.Once
+	opened v1.Layer
+	err    error
 }
 
 func (l *contextLayer) open() (v1.Layer, error) {
-	d, err := l.Digest()
-	if err != nil {
-		return nil, err
-	}
-	img, err := remote.Image(l.image, l.opts...)
-	if err != nil {
-		return nil, err
-	}
-	return img.LayerByDigest(d)
+	l.once.Do(func() {
+		d, err := l.Digest()
+		if err != nil {
+			l.err = err
+			return
+		}
+		img, err := remote.Image(l.image, l.opts...)
+		if err != nil {
+			l.err = err
+			return
+		}
+		l.opened, l.err = img.LayerByDigest(d)
+	})
+	return l.opened, l.err
 }
 
 func (l *contextLayer) Compressed() (io.ReadCloser, error) {

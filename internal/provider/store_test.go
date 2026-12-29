@@ -626,6 +626,7 @@ func TestRegistryOptionsWithholdSignedUploadError(t *testing.T) {
 	}{
 		{"patch 403", http.StatusForbidden, 0, "DENIED"},
 		{"commit 200", http.StatusAccepted, http.StatusOK, "200"},
+		{"commit 202", http.StatusAccepted, http.StatusAccepted, "202"},
 		{"commit 302 without Location", http.StatusAccepted, http.StatusFound, "302"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

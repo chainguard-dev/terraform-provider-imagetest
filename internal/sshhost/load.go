@@ -764,7 +764,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || g.realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
-	} else if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(resp.StatusCode) {
+	} else if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(req.Method, resp.StatusCode) {
 		// A push's upload goes to the Location the registry's upload
 		// initiation answered with (go-containerregistry's PATCH and
 		// commit PUT, each a fresh request), which can be a signed object
@@ -782,11 +782,19 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // writeAccepted reports whether code is one go-containerregistry accepts
-// for a write that carries a query: 201 Created or 202 Accepted for an
-// upload's initiation or mount, those or 204 No Content for its PATCH, and
-// 201 for its commit PUT (remote.writer). It reads none of their bodies.
-func writeAccepted(code int) bool {
-	return code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusNoContent
+// for a write with method that carries a query: 201 Created or 202
+// Accepted for an upload's initiation or mount (POST), those or 204 No
+// Content for its PATCH, and only 201 for its commit PUT (remote.writer).
+// It reads none of their bodies.
+func writeAccepted(method string, code int) bool {
+	switch method {
+	case http.MethodPost:
+		return code == http.StatusCreated || code == http.StatusAccepted
+	case http.MethodPatch:
+		return code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusNoContent
+	default:
+		return code == http.StatusCreated
+	}
 }
 
 // maxManifestBytes caps a manifest or index response a load reads: the
