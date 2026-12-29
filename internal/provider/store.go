@@ -287,7 +287,9 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 // with the layers to a registry that has no copy of them. Each layer keeps
 // its digest, diff ID, size and media type, read during Configure, and stays
 // a remote.MountableLayer, so a push to the entrypoint's registry still
-// mounts it instead of uploading it.
+// mounts it instead of uploading it. A read reopens the layer through its
+// image, by manifest digest, so its manifest descriptor's inline data and
+// urls serve it as they did during Configure (see contextLayer).
 func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option) []v1.Layer {
 	opts := append(slices.Clip(ropts), remote.WithContext(ctx))
 	out := make([]v1.Layer, 0, len(layers))
@@ -298,7 +300,7 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 			continue
 		}
 		out = append(out, &remote.MountableLayer{
-			Layer:     &contextLayer{Layer: ml.Layer, repo: ml.Reference.Context(), opts: opts},
+			Layer:     &contextLayer{Layer: ml.Layer, image: ml.Reference, opts: opts},
 			Reference: ml.Reference,
 		})
 	}
@@ -306,11 +308,16 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 }
 
 // contextLayer is a stored entrypoint layer that opens its blob with opts,
-// which carry the reading resource's context.
+// which carry the reading resource's context. It reopens image, the
+// entrypoint image it came from by manifest digest, and takes the layer
+// from that image's manifest rather than reading the blob by digest alone
+// (remote.Layer): a layer whose descriptor carries its bytes inline (data)
+// or a urls fallback reads as it did during Configure, from a registry
+// that serves the manifest without hosting the blob too.
 type contextLayer struct {
 	v1.Layer
-	repo name.Repository
-	opts []remote.Option
+	image name.Reference
+	opts  []remote.Option
 }
 
 func (l *contextLayer) open() (v1.Layer, error) {
@@ -318,7 +325,11 @@ func (l *contextLayer) open() (v1.Layer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return remote.Layer(l.repo.Digest(d.String()), l.opts...)
+	img, err := remote.Image(l.image, l.opts...)
+	if err != nil {
+		return nil, err
+	}
+	return img.LayerByDigest(d)
 }
 
 func (l *contextLayer) Compressed() (io.ReadCloser, error) {

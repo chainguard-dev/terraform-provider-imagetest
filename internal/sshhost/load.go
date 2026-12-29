@@ -288,9 +288,10 @@ func GuardTransport(inner http.RoundTripper) http.RoundTripper {
 // number of such exchanges, and only one whose retry trails by more than
 // that many others is refused.
 //
-// It also records the realm of every Bearer challenge the guard sees
-// (realms), so a token GET is told from another GET with scope or service
-// in its query (see isTokenRequest).
+// It also records the realm and service of the challenge each registry's
+// /v2/ discovery answered with, the one go-containerregistry picks
+// (discovered), so a token GET is told from another GET with scope or
+// service in its query (see isTokenRequest).
 type crossHostTokens struct {
 	mu         sync.Mutex
 	challenges []crossHostGrant
@@ -384,58 +385,97 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 	}
 }
 
-// realmChallenged records the realm of each Bearer challenge resp carries
-// (see isTokenRequest), whatever request it answers: the registry's /v2/
-// discovery, a read whose token lacks a scope, or a redirected read.
-func (c *crossHostTokens) realmChallenged(resp *http.Response) {
-	if c == nil || resp.StatusCode != http.StatusUnauthorized {
+// discovered records the realm and service of the challenge that resp, a
+// registry's answer to its /v2/ discovery, carries, when it is the Bearer
+// challenge go-containerregistry picks (pickFromMultipleChallenges: the
+// first Basic or Bearer one). Every token GET a registry client sends after
+// a discovery goes to that realm with that service (refreshBasic, from
+// fromChallenge), however long the client lives, while a challenge on any
+// other response changes neither (bearerTransport.RoundTrip keeps its realm;
+// a redirected read's exchange is matched exactly, see challenged). So a
+// realm another registry names, or one a redirected read's challenge names,
+// is never taken for a discovered one.
+func (c *crossHostTokens) discovered(req *http.Request, resp *http.Response) {
+	if c == nil || resp.StatusCode != http.StatusUnauthorized || !isPingRequest(firstRequest(req)) {
 		return
 	}
 	for _, h := range resp.Header.Values("WWW-Authenticate") {
 		scheme, params := parseChallenge(h)
+		if scheme != "basic" && scheme != "bearer" {
+			continue
+		}
 		realm, ok := params["realm"]
 		if scheme != "bearer" || !ok {
-			continue
+			return
 		}
 		u, ok := exchangeRequestURL(realm)
 		if !ok {
-			continue
+			return
 		}
-		key := realmKey(u)
+		key := realmKey(u, params["service"])
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		if i := slices.Index(c.realms, key); i >= 0 {
 			c.realms = slices.Delete(c.realms, i, i+1)
 		}
-		if len(c.realms) >= maxCrossHostTokens {
+		if len(c.realms) >= maxDiscoveredRealms {
 			c.realms = c.realms[1:]
 		}
 		c.realms = append(c.realms, key)
-		c.mu.Unlock()
+		return
 	}
 }
 
-// challengedRealm reports whether u, a GET's URL, is a token exchange at a
-// realm a Bearer challenge named: the realm with go-containerregistry's
-// scope and service set in its query (refreshBasic).
-func (c *crossHostTokens) challengedRealm(u *url.URL) bool {
-	key := realmKey(u)
+// maxDiscoveredRealms bounds the discovered realms crossHostTokens keeps,
+// past which the oldest is dropped. A discovery records one realm, and a
+// registry's next discovery moves its realm to the end rather than adding
+// one, so only a provider that discovers this many distinct realms forgets
+// one.
+const maxDiscoveredRealms = 4096
+
+// discoveredRealm reports whether u, a GET's URL, is a token GET at a
+// discovered realm: that realm with go-containerregistry's scope and
+// service set in its query (refreshBasic), service the one the
+// discovery's challenge named. The client always asks for at least one
+// scope, its repository's, so a GET with no scope is not one.
+func (c *crossHostTokens) discoveredRealm(u *url.URL) bool {
+	q := u.Query()
+	if !q.Has("scope") || !q.Has("service") {
+		return false
+	}
+	key := realmKey(u, q.Get("service"))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Contains(c.realms, key)
 }
 
+// exchangeChallenged reports whether u is exactly the URL of the token GET
+// go-containerregistry sends for a redirected read's challenge (see
+// challenged).
+func (c *crossHostTokens) exchangeChallenged(u *url.URL) bool {
+	key := sha256.Sum256([]byte(u.String()))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ch := range c.challenges {
+		if ch.key == key {
+			return true
+		}
+	}
+	return false
+}
+
 // realmKey fingerprints u, a realm or a token GET's URL, without the scope
-// and service go-containerregistry sets in a token GET's query, so a realm
-// and every exchange at it share one key. A realm can run to megabytes, and
-// only the fingerprint is kept.
-func realmKey(u *url.URL) [sha256.Size]byte {
+// and service go-containerregistry sets in a token GET's query, together
+// with service, so a realm and every exchange at it for that service share
+// one key. A realm can run to megabytes, and only the fingerprint is kept.
+func realmKey(u *url.URL, service string) [sha256.Size]byte {
 	v := u.Query()
 	v.Del("scope")
 	v.Del("service")
 	k := *u
 	k.RawQuery = v.Encode()
 	k.Fragment, k.RawFragment = "", ""
-	return sha256.Sum256([]byte(k.String()))
+	return sha256.Sum256([]byte(k.String() + "\x00" + service))
 }
 
 // exchangeRequestURL returns the URL of a token GET at realm, as
@@ -597,8 +637,12 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// host. go-containerregistry's OAuth token request is a POST whose body
 	// carries the caller's refresh token (an identity token), and its realm
 	// redirect check lets a token service send it to another public HTTPS
-	// origin, so a body never follows a redirect off its origin.
-	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody &&
+	// origin, so a token request's body never follows a redirect off its
+	// origin. Other bodies do: a registry can answer a blob upload's PATCH
+	// with a 307 to a signed object store URL, which the distribution spec
+	// allows, and the layer is resent there (the client sets GetBody). Its
+	// Authorization header is still held to the registry by the check below.
+	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody && g.isTokenRequest(req) &&
 		(!sameOrigin(prev.Request.URL, req.URL) || !sameAuthority(sentAuthority(prev.Request), sentAuthority(req))) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would resend the request's body, which can carry a credential, to another origin", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
 	}
@@ -649,7 +693,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 	g.crossHost.challenged(req, resp)
-	g.crossHost.realmChallenged(resp)
+	g.crossHost.discovered(req, resp)
 	// net/http follows a redirect by parsing its Location against the
 	// request's URL, and quotes the raw Location in the error when that
 	// fails. A malformed Location can carry a presigned query too, in a
@@ -720,18 +764,29 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || g.realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
-	} else if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && resp.StatusCode >= http.StatusBadRequest {
+	} else if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(resp.StatusCode) {
 		// A push's upload goes to the Location the registry's upload
 		// initiation answered with (go-containerregistry's PATCH and
 		// commit PUT, each a fresh request), which can be a signed object
-		// store URL whose error body repeats it. Its error keeps only the
-		// registry error codes, DENIED say (see withheldErrorCodes).
+		// store URL whose error body repeats it. Any status the client
+		// doesn't accept reaches its error with the body, a 200 from a
+		// storage gateway to the commit PUT or a 3xx without a Location
+		// say, so each keeps only its registry error codes, DENIED say
+		// (see withheldErrorCodes).
 		return writeErrorResponse(req, resp)
 	}
 	if !g.anyManifestSize && resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
 		return limitManifest(req, resp)
 	}
 	return resp, nil
+}
+
+// writeAccepted reports whether code is one go-containerregistry accepts
+// for a write that carries a query: 201 Created or 202 Accepted for an
+// upload's initiation or mount, those or 204 No Content for its PATCH, and
+// 201 for its commit PUT (remote.writer). It reads none of their bodies.
+func writeAccepted(code int) bool {
+	return code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusNoContent
 }
 
 // maxManifestBytes caps a manifest or index response a load reads: the
@@ -852,10 +907,12 @@ func isPingRequest(req *http.Request) bool {
 // isTokenRequest reports whether req, or the request a redirect chain
 // began with, is one of go-containerregistry's token exchanges: its OAuth
 // POST (refreshOauth), a form carrying the refresh token, or its GET
-// (refreshBasic), sent to the realm a Bearer challenge named
-// (crossHostTokens.realmChallenged). A GET with scope or service in its
-// query is not enough: a foreign layer's descriptor URL, which
-// go-containerregistry fetches directly, can carry either. A guard with no
+// (refreshBasic), sent to the realm and service a registry's discovery
+// named (crossHostTokens.discovered) or exactly the exchange a redirected
+// read's challenge asks for (crossHostTokens.challenged). A GET with scope
+// or service in its query is not enough: a foreign layer's descriptor URL,
+// which go-containerregistry fetches directly, can carry either, and a
+// realm another registry's challenge names can be any URL. A guard with no
 // crossHost (a test's) records no realm, and takes any GET with scope or
 // service in its query as a token GET.
 func (g registryGuard) isTokenRequest(req *http.Request) bool {
@@ -869,7 +926,7 @@ func (g registryGuard) isTokenRequest(req *http.Request) bool {
 		return ct == "application/x-www-form-urlencoded"
 	case http.MethodGet:
 		if g.crossHost != nil {
-			return g.crossHost.challengedRealm(first.URL)
+			return g.crossHost.discoveredRealm(first.URL) || g.crossHost.exchangeChallenged(first.URL)
 		}
 		q := first.URL.Query()
 		return q.Has("scope") || q.Has("service")

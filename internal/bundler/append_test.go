@@ -145,10 +145,18 @@ func TestMutateSharedPullerCancel(t *testing.T) {
 	defer cancel()
 	var wg sync.WaitGroup
 	var cancelledErr error
+	firstDone := make(chan struct{})
 	wg.Go(func() {
+		defer close(firstDone)
 		_, cancelledErr = Mutate(cctx, base, target, MutateOpts{RemoteOptions: shared})
 	})
-	<-probed
+	select {
+	case <-probed:
+	case <-firstDone:
+		t.Fatalf("the first bundle returned before its registry probe: %v", cancelledErr)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first bundle never sent its registry probe")
+	}
 
 	var okErr error
 	wg.Go(func() {
