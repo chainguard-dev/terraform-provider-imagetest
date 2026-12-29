@@ -613,10 +613,16 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 		// which a push doesn't upload: the pushed manifest must keep the
 		// layer's urls for a reader to get it.
 		nondistributable bool
+		// urlFlaky has the same-origin URL answer its first authenticated
+		// GET after Configure with a 503, while the registry's blob stays
+		// unavailable: the fallback read must be retried, with the
+		// registry's credentials, for the push to succeed.
+		urlFlaky bool
 	}{
 		{name: "inline data"},
 		{name: "foreign URL", foreign: true},
 		{name: "URL on the registry's origin", foreign: true, sameOrigin: true},
+		{name: "URL on the registry's origin with a transient error", foreign: true, sameOrigin: true, urlFlaky: true},
 		{name: "foreign URL with the registry down", foreign: true, srcDown: true},
 		{name: "foreign URL with a short registry blob", foreign: true, shortBlob: true},
 		{name: "non-distributable layer", foreign: true, nondistributable: true},
@@ -626,7 +632,7 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			var hidden, hiddenManifest atomic.Pointer[string]
 			hidden.Store(new(string))
 			hiddenManifest.Store(new(string))
-			var pruned, down, short atomic.Bool
+			var pruned, down, short, flaky, flaked atomic.Bool
 			reg := registry.New(quiet)
 			var data []byte
 			// The registry, private: every request needs its credentials.
@@ -641,6 +647,11 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 					return
 				}
 				if r.URL.Path == "/layer" {
+					if flaky.CompareAndSwap(true, false) {
+						flaked.Store(true)
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					_, _ = w.Write(data)
 					return
 				}
@@ -738,12 +749,16 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			pruned.Store(true)
 			down.Store(tc.srcDown)
 			short.Store(tc.shortBlob)
+			flaky.Store(tc.urlFlaky)
 
 			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.keychain)...)
 			require.NoError(t, err)
 			ref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:data")
 			require.NoError(t, err)
 			require.NoError(t, remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...))
+			if tc.urlFlaky {
+				require.True(t, flaked.Load(), "the same-origin URL never answered with its 503")
+			}
 
 			// The pushed manifest keeps the layer's descriptor, its data
 			// included, and a reader gets the layer from it. Only a
