@@ -245,18 +245,24 @@ const maxRedirects = 10
 //
 // crossHost follows the bearer tokens go-containerregistry gets for a
 // registry a read was redirected to (see crossHostTokens); nil follows none.
+//
+// anyManifestSize leaves manifest reads uncapped by maxManifestBytes, which
+// only a load needs (see GuardTransport).
 type registryGuard struct {
-	inner     http.RoundTripper
-	crossHost *crossHostTokens
+	inner           http.RoundTripper
+	crossHost       *crossHostTokens
+	anyManifestSize bool
 }
 
 // GuardTransport returns inner, normally registrytransport.New's, behind
 // the checks a load's registry reads get (see registryGuard). The
 // provider's shared pusher and puller send through it too, so bundling,
 // publishing and test image reads get the same redirect, body and token
-// response handling as a load.
+// response handling as a load. Its manifest reads are not capped at
+// maxManifestBytes, a load's limit: the provider reads a base index of
+// any size go-containerregistry accepts, as it did before.
 func GuardTransport(inner http.RoundTripper) http.RoundTripper {
-	return registryGuard{inner: inner, crossHost: &crossHostTokens{}}
+	return registryGuard{inner: inner, crossHost: &crossHostTokens{}, anyManifestSize: true}
 }
 
 // crossHostTokens lets a redirected read carry the token its destination's
@@ -722,7 +728,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		// registry error codes, DENIED say (see withheldErrorCodes).
 		return writeErrorResponse(req, resp)
 	}
-	if resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
+	if !g.anyManifestSize && resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
 		return limitManifest(req, resp)
 	}
 	return resp, nil

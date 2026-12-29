@@ -399,7 +399,9 @@ func TestRegistryTransportTokenRedirectKeepsBody(t *testing.T) {
 // error must not quote it.
 func TestRegistryOptionsWithholdSignedErrorBody(t *testing.T) {
 	const sig = "synthetic-signature-d4e5f6"
+	var storeHits atomic.Int32
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		storeHits.Add(1)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Resource>"+r.URL.Path+"?"+r.URL.RawQuery+"</Resource></Error>")
 	}))
@@ -416,7 +418,30 @@ func TestRegistryOptionsWithholdSignedErrorBody(t *testing.T) {
 	require.NoError(t, err)
 	_, err = remote.Get(ref, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...)
 	require.Error(t, err)
+	assert.NotZero(t, storeHits.Load(), "the redirect never reached the object store")
+	assert.Contains(t, err.Error(), "403", "the caller should get the object store's status")
 	assert.NotContains(t, err.Error(), sig)
+}
+
+// TestRegistryOptionsLargeManifest reads, through the shared registry
+// options, an index over the 4 MiB an ssh load caps manifests at: the
+// provider's own reads take any size go-containerregistry accepts.
+func TestRegistryOptionsLargeManifest(t *testing.T) {
+	idx := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[],"annotations":{"pad":"` + strings.Repeat("x", 5<<20) + `"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/" {
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+		_, _ = io.WriteString(w, idx)
+	}))
+	t.Cleanup(srv.Close)
+
+	ref, err := name.ParseReference(strings.TrimPrefix(srv.URL, "http://") + "/base:latest")
+	require.NoError(t, err)
+	desc, err := remote.Get(ref, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...)
+	require.NoError(t, err)
+	assert.Len(t, desc.Manifest, len(idx))
 }
 
 // TestEntrypointLayersOutliveConfigure makes a provider store under a
