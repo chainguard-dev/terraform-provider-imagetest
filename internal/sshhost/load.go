@@ -764,7 +764,10 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if g.isTokenRequest(req) {
 		return tokenResponse(req, resp, g.crossHost)
 	}
-	if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(req, resp.StatusCode) {
+	// A write is classified by the request that began its chain: a 302 or
+	// 303 turns a commit PUT into a GET, whose 200 go-containerregistry
+	// still fails against the PUT's 201, body and all.
+	if first := firstRequest(req); first.Method != http.MethodGet && first.Method != http.MethodHead && (req.URL.RawQuery != "" || first.URL.RawQuery != "") && !writeAccepted(first, resp.StatusCode) {
 		// A push's upload goes to the Location the registry's upload
 		// initiation answered with (go-containerregistry's PATCH and
 		// commit PUT, each a fresh request), which can be a signed object

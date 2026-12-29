@@ -925,7 +925,7 @@ func (t *TestsResource) buildTestImages(ctx context.Context, data *TestsResource
 						return base, nil
 					}
 
-					return mutate.AppendLayers(base, entrypointLayersUnder(ctx, el, t.ropts)...)
+					return mutate.AppendLayers(base, entrypointLayersUnder(ctx, el, t.ropts, t.keychain)...)
 				},
 				func(base v1.Image) (v1.Image, error) {
 					return mutate.AppendLayers(base, sls...)

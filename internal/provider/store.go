@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/entrypoint"
@@ -29,7 +30,9 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"golang.org/x/net/idna"
 	"golang.org/x/oauth2"
 )
 
@@ -319,7 +322,7 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 // a remote.MountableLayer, so a push to the entrypoint's registry still
 // mounts it instead of uploading it. A read opens the bytes from the layer's
 // descriptor in the manifest Configure verified (see contextLayer).
-func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option) []v1.Layer {
+func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option, kc authn.Keychain) []v1.Layer {
 	opts := append(slices.Clip(ropts), remote.WithContext(ctx))
 	out := make([]v1.Layer, 0, len(layers))
 	for _, l := range layers {
@@ -329,7 +332,7 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 			continue
 		}
 		out = append(out, &remote.MountableLayer{
-			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, ctx: ctx, opts: opts},
+			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, ctx: ctx, opts: opts, kc: kc},
 			Reference: el.Reference,
 		})
 	}
@@ -351,9 +354,11 @@ type entrypointLayer struct {
 // opened it then:
 //   - bytes the descriptor carries inline (data), checked against its
 //     digest and size, with no request;
-//   - otherwise the blob from repo by its digest, which go-containerregistry
-//     verifies, and if that fails, each of the descriptor's urls in turn,
-//     with go-containerregistry's checks (see openForeignLayer).
+//   - otherwise the blob from repo by its digest, held to the descriptor's
+//     size and digest, and if that fails, each of the descriptor's urls in
+//     turn, with go-containerregistry's checks (see openForeignLayer). As
+//     go-containerregistry reads them, with repo's credentials (from kc)
+//     on a request to repo's registry and none on any other origin.
 //
 // Neither the index nor the child manifest is read again, so a tag that
 // moved on, an index the registry pruned since, or a child it served only
@@ -366,6 +371,7 @@ type contextLayer struct {
 	desc v1.Descriptor
 	ctx  context.Context
 	opts []remote.Option
+	kc   authn.Keychain
 }
 
 // openBlob opens the layer's compressed bytes, verified against desc.
@@ -381,20 +387,46 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
+	// go-containerregistry opens a layer by digest with no expected size,
+	// so a chunked response could stream on past it; the descriptor's
+	// holds it.
 	rc, err := rl.Compressed()
-	if err == nil || len(d.URLs) == 0 {
-		return rc, err
+	if err == nil {
+		return newVerifiedBlob(rc, rc, d, "the registry")
+	}
+	if len(d.URLs) == 0 {
+		return nil, err
 	}
 	errs := []error{err}
+	rt, err := l.registryAuthTransport()
+	if err != nil {
+		return nil, errors.Join(append(errs, err)...)
+	}
 	insecure := l.repo.Scheme() == "http"
 	for _, u := range d.URLs {
-		rc, err := openForeignLayer(l.ctx, u, d, insecure)
+		rc, err := openForeignLayer(l.ctx, rt, u, d, insecure)
 		if err == nil {
 			return rc, nil
 		}
 		errs = append(errs, err)
 	}
 	return nil, errors.Join(errs...)
+}
+
+// registryAuthTransport is registryTransport with repo's pull credentials
+// from kc, which go-containerregistry's transport sends only on a request
+// to repo's registry, the one a descriptor URL on that origin is read with
+// during Configure (remote.fetcher.fetchForeignBlobURL).
+func (l *contextLayer) registryAuthTransport() (http.RoundTripper, error) {
+	auth, err := authn.Resolve(l.ctx, l.kc, l.repo)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint layer %s: resolving credentials for %s: %w", l.desc.Digest, l.repo.RegistryStr(), err)
+	}
+	rt, err := transport.NewWithContext(l.ctx, l.repo.Registry, auth, registryTransport, []string{l.repo.Scope(transport.PullScope)})
+	if err != nil {
+		return nil, registrytransport.RedactURLQueries(fmt.Errorf("entrypoint layer %s: authenticating to %s: %w", l.desc.Digest, l.repo.RegistryStr(), err))
+	}
+	return rt, nil
 }
 
 // checkInline reports whether d's inline data (its data member) matches its
@@ -421,7 +453,7 @@ func checkInline(d v1.Descriptor) error {
 // address, at every redirect too; a 200; and bytes that match d's size and
 // digest. Errors name the URL without its query, which may carry a signed
 // storage token.
-func openForeignLayer(ctx context.Context, rawURL string, d v1.Descriptor, insecure bool) (io.ReadCloser, error) {
+func openForeignLayer(ctx context.Context, rt http.RoundTripper, rawURL string, d v1.Descriptor, insecure bool) (io.ReadCloser, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("entrypoint layer %s: parsing one of its urls: %w", d.Digest, registrytransport.RedactURLQueries(err))
@@ -430,7 +462,7 @@ func openForeignLayer(ctx context.Context, rawURL string, d v1.Descriptor, insec
 		return nil, err
 	}
 	client := &http.Client{
-		Transport: registryTransport,
+		Transport: rt,
 		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
 			return checkForeignURL(req.URL, insecure)
 		},
@@ -447,12 +479,29 @@ func openForeignLayer(ctx context.Context, rawURL string, d v1.Descriptor, insec
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, urlWithoutQuery(u), resp.Status)
 	}
+	return newVerifiedBlob(resp.Body, resp.Body, d, "its foreign URL")
+}
+
+// newVerifiedBlob is a verifiedBlob over r, closed by c, which from names.
+// It closes c if d's digest algorithm is unknown.
+func newVerifiedBlob(r io.Reader, c io.Closer, d v1.Descriptor, from string) (io.ReadCloser, error) {
 	h, err := v1.Hasher(d.Digest.Algorithm)
 	if err != nil {
-		_ = resp.Body.Close()
+		_ = c.Close()
 		return nil, fmt.Errorf("entrypoint layer %s: %w", d.Digest, err)
 	}
-	return &verifiedBlob{r: io.LimitReader(resp.Body, d.Size+1), c: resp.Body, h: h, d: d}, nil
+	return &verifiedBlob{r: io.LimitReader(r, d.Size+1), c: c, h: h, d: d, from: from}, nil
+}
+
+// isASCII reports whether s is all ASCII, as net/http checks a host before
+// its IDNA lookup.
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // checkForeignURL is go-containerregistry's foreign layer URL check
@@ -473,6 +522,16 @@ func checkForeignURL(u *url.URL, insecure bool) error {
 		return fmt.Errorf("foreign layer URL %s: scheme %q is not allowed; use https", urlWithoutQuery(u), u.Scheme)
 	}
 	host, _, _ := strings.Cut(u.Hostname(), "%")
+	// net/http dials a non-ASCII host by its IDNA lookup form, in which
+	// fullwidth digits ("１２７.０.０.１") are an IP address; it is checked
+	// in that form.
+	if !isASCII(host) {
+		h, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return fmt.Errorf("foreign layer URL %s: its host is not a valid name: %w", urlWithoutQuery(u), err)
+		}
+		host = h
+	}
 	if a, err := netip.ParseAddr(host); err == nil {
 		a = a.Unmap()
 		if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() {
@@ -496,15 +555,16 @@ func urlWithoutQuery(u *url.URL) string {
 	return v.String()
 }
 
-// verifiedBlob reads a foreign layer's body and fails the read that ends it
+// verifiedBlob reads an entrypoint layer's blob and fails the read that ends it
 // unless the bytes match d's size and digest, as go-containerregistry's
 // verify.ReadCloser does. r is limited to one byte over d's size.
 type verifiedBlob struct {
-	r io.Reader
-	c io.Closer
-	h hash.Hash
-	n int64
-	d v1.Descriptor
+	r    io.Reader
+	c    io.Closer
+	h    hash.Hash
+	n    int64
+	d    v1.Descriptor
+	from string // what served the bytes, for errors
 }
 
 func (v *verifiedBlob) Read(p []byte) (int, error) {
@@ -512,14 +572,14 @@ func (v *verifiedBlob) Read(p []byte) (int, error) {
 	v.h.Write(p[:n])
 	v.n += int64(n)
 	if v.n > v.d.Size {
-		return n, fmt.Errorf("entrypoint layer %s: its foreign URL served over %d bytes", v.d.Digest, v.d.Size)
+		return n, fmt.Errorf("entrypoint layer %s: %s served over %d bytes", v.d.Digest, v.from, v.d.Size)
 	}
 	if err == io.EOF {
 		if v.n != v.d.Size {
-			return n, fmt.Errorf("entrypoint layer %s: its foreign URL served %d bytes, not %d", v.d.Digest, v.n, v.d.Size)
+			return n, fmt.Errorf("entrypoint layer %s: %s served %d bytes, not %d", v.d.Digest, v.from, v.n, v.d.Size)
 		}
 		if got := hex.EncodeToString(v.h.Sum(nil)); got != v.d.Digest.Hex {
-			return n, fmt.Errorf("entrypoint layer %s: its foreign URL served digest %s:%s", v.d.Digest, v.d.Digest.Algorithm, got)
+			return n, fmt.Errorf("entrypoint layer %s: %s served digest %s:%s", v.d.Digest, v.from, v.d.Digest.Algorithm, got)
 		}
 	}
 	return n, err
