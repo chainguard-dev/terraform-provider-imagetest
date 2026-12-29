@@ -791,8 +791,10 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 // for req, a write that carries a query: 201 Created or 202 Accepted for an
 // upload's initiation or mount (POST), those or 204 No Content for its
 // PATCH, 200 OK, 201 or 202 for a manifest PUT a redirect sent there (its
-// chain began at /v2/<name>/manifests/<ref>), and only 201 for an upload's
-// commit PUT (remote.writer). It reads none of their bodies.
+// chain began at /v2/<name>/manifests/<ref> with the manifest as its body),
+// and only 201 for an upload's commit PUT (remote.writer), which has no
+// body: the registry picks its Location, a manifest-shaped path included.
+// It reads none of their bodies.
 func writeAccepted(req *http.Request, code int) bool {
 	switch req.Method {
 	case http.MethodPost:
@@ -800,13 +802,19 @@ func writeAccepted(req *http.Request, code int) bool {
 	case http.MethodPatch:
 		return code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusNoContent
 	case http.MethodPut:
-		if isManifestRequest(req) {
+		if isManifestRequest(req) && hasBody(firstRequest(req)) {
 			return code == http.StatusOK || code == http.StatusCreated || code == http.StatusAccepted
 		}
 		return code == http.StatusCreated
 	default:
 		return code == http.StatusCreated
 	}
+}
+
+// hasBody reports whether req was sent with a body: a manifest PUT carries
+// the manifest, a blob upload's commit PUT nothing.
+func hasBody(req *http.Request) bool {
+	return req.ContentLength != 0 || (req.Body != nil && req.Body != http.NoBody)
 }
 
 // maxManifestBytes caps a manifest or index response a load reads: the
@@ -1031,14 +1039,19 @@ func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostT
 	return resp, nil
 }
 
-// notJSON reports whether raw, a body or its first bytes, has a JSON syntax
-// error: a truncated object is not one, so a token response over
+// notJSON reports whether raw, a body or its first bytes, isn't one JSON
+// value: it has a syntax error, or anything but whitespace follows its first
+// value (a tar whose first entry is named {} has NUL padding there). A
+// truncated value is not a syntax error, so a token response over
 // maxTokenResponseBytes is still refused rather than passed.
 func notJSON(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	var v json.RawMessage
-	var se *json.SyntaxError
-	return errors.As(json.NewDecoder(bytes.NewReader(raw)).Decode(&v), &se) ||
-		(len(raw) <= maxTokenResponseBytes && !json.Valid(raw))
+	if err := dec.Decode(&v); err != nil {
+		var se *json.SyntaxError
+		return errors.As(err, &se) || (len(raw) <= maxTokenResponseBytes && !json.Valid(raw))
+	}
+	return len(bytes.TrimLeft(raw[dec.InputOffset():], " \t\r\n")) != 0
 }
 
 // tokenSniffBytes bounds the leading whitespace startsJSONObject skips.

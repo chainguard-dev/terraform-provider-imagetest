@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -514,7 +516,21 @@ func TestEntrypointLayersWithoutTheirIndex(t *testing.T) {
 			quiet := registry.Logger(log.New(io.Discard, "", 0))
 			reg := registry.New(quiet)
 			var pruned atomic.Bool
-			var idxSHA256, idxSHA512 string
+			img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64", RootFS: v1.RootFS{Type: "layers"}})
+			require.NoError(t, err)
+			img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
+			require.NoError(t, err)
+			idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+				Add:      img,
+				Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
+			})
+			raw, err := idx.RawManifest()
+			require.NoError(t, err)
+			d256, err := idx.Digest()
+			require.NoError(t, err)
+			sum := sha512.Sum512(raw)
+			// Set before the source serves anything: its handler reads them.
+			idxSHA256, idxSHA512 := d256.String(), "sha512:"+hex.EncodeToString(sum[:])
 			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				p := r.URL.Path
 				if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -524,7 +540,7 @@ func TestEntrypointLayersWithoutTheirIndex(t *testing.T) {
 				switch {
 				case tc.sha512 && strings.HasSuffix(p, "/manifests/"+idxSHA512) && !pruned.Load():
 					r.URL.Path = strings.TrimSuffix(p, idxSHA512) + "hidden"
-				case strings.HasSuffix(p, "/manifests/hidden"), strings.HasSuffix(p, "/manifests/"+idxSHA256),
+				case strings.HasSuffix(p, "/manifests/hidden"), (tc.sha512 || pruned.Load()) && strings.HasSuffix(p, "/manifests/"+idxSHA256),
 					pruned.Load() && strings.HasSuffix(p, "/manifests/"+idxSHA512), pruned.Load() && strings.HasSuffix(p, "/manifests/latest"):
 					w.WriteHeader(http.StatusNotFound)
 					return
@@ -535,26 +551,11 @@ func TestEntrypointLayersWithoutTheirIndex(t *testing.T) {
 			dst := httptest.NewServer(registry.New(quiet))
 			defer dst.Close()
 
-			img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64", RootFS: v1.RootFS{Type: "layers"}})
-			require.NoError(t, err)
-			img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
-			require.NoError(t, err)
-			idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
-				Add:      img,
-				Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
-			})
 			repo, err := name.NewRepository(strings.TrimPrefix(src.URL, "http://") + "/entrypoint")
 			require.NoError(t, err)
-			raw, err := idx.RawManifest()
-			require.NoError(t, err)
-			d256, err := idx.Digest()
-			require.NoError(t, err)
-			sum := sha512.Sum512(raw)
-			idxSHA512 = "sha512:" + hex.EncodeToString(sum[:])
 			ref := repo.Tag("latest").String()
 			if tc.sha512 {
 				require.NoError(t, remote.WriteIndex(repo.Tag("hidden"), idx))
-				idxSHA256 = d256.String()
 				ref = repo.Digest(idxSHA512).String()
 			} else {
 				require.NoError(t, remote.WriteIndex(repo.Tag("latest"), idx))
@@ -567,12 +568,6 @@ func TestEntrypointLayersWithoutTheirIndex(t *testing.T) {
 			cancel()
 			stored := store.entrypointLayers["amd64"]
 			require.Len(t, stored, 1)
-			if tc.sha512 {
-				el, ok := stored[0].(*entrypointLayer)
-				require.True(t, ok, "the stored layer should be a remote one")
-				require.Equal(t, idxSHA512, el.index.DigestStr(), "a pinned index should keep its own digest")
-			}
-			idxSHA256 = d256.String()
 			pruned.Store(true)
 
 			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts)...)
@@ -594,87 +589,184 @@ func (m rawManifest) RawManifest() ([]byte, error)        { return m.raw, nil }
 func (m rawManifest) MediaType() (types.MediaType, error) { return m.mt, nil }
 
 // TestEntrypointLayersDescriptorData is TestEntrypointLayersOutliveConfigure
-// with an entrypoint layer whose manifest descriptor carries its bytes
-// inline (data), from a registry that serves the manifest but not the blob.
-// Configure reads the layer from its descriptor, so the push after Configure
-// must too, rather than fetch the blob by digest. The index carries the
-// child manifest inline too, and the registry doesn't serve it by digest:
-// the push must take the child from the index as Configure did.
+// with an entrypoint layer the source registry doesn't serve as a blob: its
+// manifest descriptor carries its bytes inline (data), or lists a URL that
+// serves them (urls). Configure reads the layer from its descriptor, so the
+// push after Configure must too, rather than fail on the blob by digest.
+// The index carries the child manifest inline, and the registry doesn't
+// serve the child by digest; after Configure it stops serving the index as
+// well, so the push must read neither.
 func TestEntrypointLayersDescriptorData(t *testing.T) {
-	quiet := registry.Logger(log.New(io.Discard, "", 0))
-	var hidden, hiddenManifest atomic.Pointer[string]
-	hidden.Store(new(string))
-	hiddenManifest.Store(new(string))
-	reg := registry.New(quiet)
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h := *hidden.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/blobs/"+h) {
-			w.WriteHeader(http.StatusNotFound)
-			return
+	for _, tc := range []struct {
+		name    string
+		foreign bool
+	}{
+		{name: "inline data"},
+		{name: "foreign URL", foreign: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quiet := registry.Logger(log.New(io.Discard, "", 0))
+			var hidden, hiddenManifest atomic.Pointer[string]
+			hidden.Store(new(string))
+			hiddenManifest.Store(new(string))
+			var pruned atomic.Bool
+			reg := registry.New(quiet)
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if h := *hidden.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/blobs/"+h) {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				// The child manifest is served only inside the index, and
+				// the index only until Configure has read it.
+				if h := *hiddenManifest.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/manifests/"+h) ||
+					pruned.Load() && strings.Contains(r.URL.Path, "/manifests/") {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				reg.ServeHTTP(w, r)
+			}))
+			defer src.Close()
+			dst := httptest.NewServer(registry.New(quiet))
+			defer dst.Close()
+
+			img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64", RootFS: v1.RootFS{Type: "layers"}})
+			require.NoError(t, err)
+			img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
+			require.NoError(t, err)
+			repo, err := name.NewRepository(strings.TrimPrefix(src.URL, "http://") + "/entrypoint")
+			require.NoError(t, err)
+			require.NoError(t, remote.Write(repo.Tag("blobs"), img))
+
+			m, err := img.Manifest()
+			require.NoError(t, err)
+			ls, err := img.Layers()
+			require.NoError(t, err)
+			rc, err := ls[0].Compressed()
+			require.NoError(t, err)
+			data, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			require.NoError(t, rc.Close())
+			if tc.foreign {
+				// localhost, not 127.0.0.1: go-containerregistry, and the
+				// provider after it, refuse a loopback IP address as a
+				// foreign layer URL's host.
+				fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) }))
+				defer fs.Close()
+				m.Layers[0].URLs = []string{strings.Replace(fs.URL, "127.0.0.1", "localhost", 1) + "/layer?sig=synthetic"}
+			} else {
+				m.Layers[0].Data = data
+			}
+			raw, err := json.Marshal(m)
+			require.NoError(t, err)
+			mdigest, msize, err := v1.SHA256(bytes.NewReader(raw))
+			require.NoError(t, err)
+			require.NoError(t, remote.Put(repo.Digest(mdigest.String()), rawManifest{raw, types.OCIManifestSchema1}))
+			idx, err := json.Marshal(v1.IndexManifest{
+				SchemaVersion: 2,
+				MediaType:     types.OCIImageIndex,
+				Manifests: []v1.Descriptor{{
+					MediaType: types.OCIManifestSchema1, Digest: mdigest, Size: msize, Data: raw,
+					Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
+				}},
+			})
+			require.NoError(t, err)
+			require.NoError(t, remote.Put(repo.Tag("latest"), rawManifest{idx, types.OCIImageIndex}))
+			h := m.Layers[0].Digest.String()
+			hidden.Store(&h)
+			md := mdigest.String()
+			hiddenManifest.Store(&md)
+			t.Setenv("IMAGETEST_ENTRYPOINT_REF", repo.Tag("latest").String())
+
+			ctx, cancel := context.WithCancel(t.Context())
+			store, err := newProviderStore(ctx, name.Repository{}, providerKeychain(authn.NewMultiKeychain()))
+			require.NoError(t, err)
+			cancel()
+			stored := store.entrypointLayers["amd64"]
+			require.Len(t, stored, 1)
+			require.IsType(t, &entrypointLayer{}, stored[0], "the stored layer should be a remote one, which entrypointLayersUnder reopens")
+			pruned.Store(true)
+
+			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts)...)
+			require.NoError(t, err)
+			ref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:data")
+			require.NoError(t, err)
+			require.NoError(t, remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...))
+		})
+	}
+}
+
+// TestCheckForeignURL covers the foreign layer URLs a stored entrypoint
+// layer may read, as go-containerregistry's own check allows them.
+func TestCheckForeignURL(t *testing.T) {
+	for _, tc := range []struct {
+		url      string
+		insecure bool
+		ok       bool
+	}{
+		{url: "https://layers.example/blob", ok: true},
+		{url: "http://layers.example/blob"},
+		{url: "http://localhost:5000/blob", insecure: true, ok: true},
+		{url: "ftp://layers.example/blob"},
+		{url: "https://127.0.0.1/blob"},
+		{url: "https://[::ffff:10.0.0.1]/blob"},
+		{url: "https://169.254.169.254/latest"},
+		{url: "https://[fe80::1%25eth0]/blob"},
+		{url: "https://0.0.0.0/blob"},
+		{url: "https://0x7f.1/blob"},
+		{url: "https://2130706433/blob"},
+		{url: "https://8.8.8.8/blob", ok: true},
+	} {
+		u, err := url.Parse(tc.url)
+		require.NoError(t, err)
+		err = checkForeignURL(u, tc.insecure)
+		if tc.ok {
+			require.NoError(t, err, tc.url)
+		} else {
+			require.Error(t, err, tc.url)
 		}
-		// The child manifest is served only inside the index.
-		if h := *hiddenManifest.Load(); h != "" && strings.HasSuffix(r.URL.Path, "/manifests/"+h) {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		reg.ServeHTTP(w, r)
-	}))
-	defer src.Close()
-	dst := httptest.NewServer(registry.New(quiet))
-	defer dst.Close()
+	}
+}
 
-	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64", RootFS: v1.RootFS{Type: "layers"}})
+// TestOpenForeignLayerVerifies refuses a foreign layer URL's bytes that
+// don't match the descriptor, and keeps the URL's query out of the error.
+func TestOpenForeignLayerVerifies(t *testing.T) {
+	want := []byte("layer bytes")
+	d := v1.Descriptor{Size: int64(len(want))}
+	var err error
+	d.Digest, _, err = v1.SHA256(bytes.NewReader(want))
 	require.NoError(t, err)
-	img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
-	require.NoError(t, err)
-	repo, err := name.NewRepository(strings.TrimPrefix(src.URL, "http://") + "/entrypoint")
-	require.NoError(t, err)
-	require.NoError(t, remote.Write(repo.Tag("blobs"), img))
-
-	// The image's manifest with the layer's bytes in its descriptor.
-	m, err := img.Manifest()
-	require.NoError(t, err)
-	ls, err := img.Layers()
-	require.NoError(t, err)
-	rc, err := ls[0].Compressed()
-	require.NoError(t, err)
-	data, err := io.ReadAll(rc)
-	require.NoError(t, err)
-	require.NoError(t, rc.Close())
-	m.Layers[0].Data = data
-	raw, err := json.Marshal(m)
-	require.NoError(t, err)
-	mdigest, msize, err := v1.SHA256(bytes.NewReader(raw))
-	require.NoError(t, err)
-	require.NoError(t, remote.Put(repo.Digest(mdigest.String()), rawManifest{raw, types.OCIManifestSchema1}))
-	idx, err := json.Marshal(v1.IndexManifest{
-		SchemaVersion: 2,
-		MediaType:     types.OCIImageIndex,
-		Manifests: []v1.Descriptor{{
-			MediaType: types.OCIManifestSchema1, Digest: mdigest, Size: msize, Data: raw,
-			Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
-		}},
-	})
-	require.NoError(t, err)
-	require.NoError(t, remote.Put(repo.Tag("latest"), rawManifest{idx, types.OCIImageIndex}))
-	h := m.Layers[0].Digest.String()
-	hidden.Store(&h)
-	md := mdigest.String()
-	hiddenManifest.Store(&md)
-	t.Setenv("IMAGETEST_ENTRYPOINT_REF", repo.Tag("latest").String())
-
-	ctx, cancel := context.WithCancel(t.Context())
-	store, err := newProviderStore(ctx, name.Repository{}, providerKeychain(authn.NewMultiKeychain()))
-	require.NoError(t, err)
-	cancel()
-	stored := store.entrypointLayers["amd64"]
-	require.Len(t, stored, 1)
-	require.IsType(t, &entrypointLayer{}, stored[0], "the stored layer should be a remote one, which entrypointLayersUnder reopens")
-
-	out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts)...)
-	require.NoError(t, err)
-	ref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:data")
-	require.NoError(t, err)
-	require.NoError(t, remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...))
+	for _, tc := range []struct {
+		name string
+		body string
+		code int
+		ok   bool
+	}{
+		{name: "match", body: string(want), code: http.StatusOK, ok: true},
+		{name: "other bytes", body: "layer bytez", code: http.StatusOK},
+		{name: "short", body: "layer", code: http.StatusOK},
+		{name: "long", body: string(want) + "!", code: http.StatusOK},
+		{name: "not found", body: "sig=synthetic", code: http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer fs.Close()
+			u := strings.Replace(fs.URL, "127.0.0.1", "localhost", 1) + "/layer?sig=synthetic"
+			rc, err := openForeignLayer(t.Context(), u, d, true)
+			if err == nil {
+				_, err = io.ReadAll(rc)
+				require.NoError(t, rc.Close())
+			}
+			if tc.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "synthetic")
+		})
+	}
 }
 
 // TestMutateRefusedTokenRedirectRedacted bundles through the shared
@@ -724,13 +816,22 @@ func TestRegistryOptionsWithholdSignedUploadError(t *testing.T) {
 		patchStatus int
 		putStatus   int
 		want        string
+		commitPath  string // the commit PUT's path, which the PATCH's Location names
 	}{
-		{"patch 403", http.StatusForbidden, 0, "DENIED"},
-		{"commit 200", http.StatusAccepted, http.StatusOK, "200"},
-		{"commit 202", http.StatusAccepted, http.StatusAccepted, "202"},
-		{"commit 302 without Location", http.StatusAccepted, http.StatusFound, "302"},
+		{"patch 403", http.StatusForbidden, 0, "DENIED", ""},
+		{"commit 200", http.StatusAccepted, http.StatusOK, "200", ""},
+		{"commit 202", http.StatusAccepted, http.StatusAccepted, "202", ""},
+		{"commit 302 without Location", http.StatusAccepted, http.StatusFound, "302", ""},
+		// A registry picks the commit's Location, a manifest-shaped one
+		// too; the bodyless commit PUT is still no manifest PUT.
+		{"manifest-shaped commit 200", http.StatusAccepted, http.StatusOK, "200", "/v2/tests/manifests/upload"},
+		{"manifest-shaped commit 202", http.StatusAccepted, http.StatusAccepted, "202", "/v2/tests/manifests/upload"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			commitPath := tc.commitPath
+			if commitPath == "" {
+				commitPath = "/upload/u"
+			}
 			echo := func(w http.ResponseWriter, r *http.Request, status int) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
@@ -752,9 +853,9 @@ func TestRegistryOptionsWithholdSignedUploadError(t *testing.T) {
 						echo(w, r, tc.patchStatus)
 						return
 					}
-					w.Header().Set("Location", "/upload/u?X-Amz-Signature="+sig)
+					w.Header().Set("Location", commitPath+"?X-Amz-Signature="+sig)
 					w.WriteHeader(http.StatusAccepted)
-				case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/upload/"):
+				case r.Method == http.MethodPut && r.URL.Path == commitPath:
 					echo(w, r, tc.putStatus)
 				default:
 					w.WriteHeader(http.StatusNotFound)
@@ -807,6 +908,12 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 				failed   atomic.Bool
 			)
 			var manifestStored atomic.Bool
+			// The registry requires a credential, which every request to it
+			// carries, the original PATCH included; the PATCH the 307 sends
+			// to the object store must carry none (the store refuses one).
+			cred := &authn.Basic{Username: "imagetest", Password: "synthetic-registry-pass"}
+			wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(cred.Username+":"+cred.Password))
+			var authedPatches atomic.Int32
 			storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/manifests/") && r.URL.Query().Get("X-Amz-Signature") != "" {
 					if _, err := io.ReadAll(r.Body); err != nil {
@@ -849,6 +956,11 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 			t.Cleanup(storage.Close)
 			var next atomic.Int32
 			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != wantAuth {
+					w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
 				switch {
 				case r.URL.Path == "/v2/":
 				case r.Method == http.MethodHead:
@@ -861,6 +973,7 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 					w.Header().Set("Location", loc)
 					w.WriteHeader(http.StatusAccepted)
 				case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/upload/"):
+					authedPatches.Add(1)
 					w.Header().Set("Location", storage.URL+"/bucket/"+strings.TrimPrefix(r.URL.Path, "/upload/")+"?X-Amz-Signature=synthetic")
 					if tc.signed {
 						// Promise more body than is sent: reading it fails.
@@ -896,10 +1009,11 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 			require.NoError(t, err)
 			img, err := mutate.AppendLayers(empty.Image, tarLayer(t, "a"))
 			require.NoError(t, err)
-			require.NoError(t, remote.Write(ref, img, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...))
+			require.NoError(t, remote.Write(ref, img, append(newRegistryOptions(registryKeychain{registry: ref.Context().RegistryStr(), auth: cred}), remote.WithContext(t.Context()))...))
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Len(t, uploaded, 2, "the layer and config should both reach the object store")
+			assert.Positive(t, authedPatches.Load(), "the original PATCH should reach the registry with its credential")
 			if tc.failFirst {
 				assert.True(t, failed.Load(), "the first upload should have failed and been restarted")
 			}
@@ -952,10 +1066,13 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	require.NoError(t, frc.Close())
 	// OCI uncompressed nondistributable layers too, plain tars whose first
 	// entry's name starts with '{', so their bodies start like a JSON
-	// object: a small one, and one over the token response limit.
+	// object: a small one, one over the token response limit, and one over
+	// it whose first entry's name, {}, is a whole JSON object, which the
+	// tar header's NUL padding follows.
 	brace := map[string][]byte{
 		"/brace-small.tar": rawTar(t, "{file", []byte("x")),
 		"/brace-large.tar": rawTar(t, "{metadata", bytes.Repeat([]byte("y"), 2<<20)),
+		"/brace-empty.tar": rawTar(t, "{}", bytes.Repeat([]byte("z"), 2<<20)),
 	}
 	layers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/foreign.tar.gz" {
@@ -989,7 +1106,7 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	t.Cleanup(hostile.Close)
 	href, err := name.ParseReference(strings.TrimPrefix(hostile.URL, "http://") + "/a:latest")
 	require.NoError(t, err)
-	for _, u := range []string{manifestURL, layersURL + "/base.tar.gz", layersURL + "/foreign.tar.gz", layersURL + "/brace-small.tar", layersURL + "/brace-large.tar"} {
+	for _, u := range []string{manifestURL, layersURL + "/base.tar.gz", layersURL + "/foreign.tar.gz", layersURL + "/brace-small.tar", layersURL + "/brace-large.tar", layersURL + "/brace-empty.tar"} {
 		realm.Store(&u)
 		_, err := remote.Get(href, opts...)
 		require.Error(t, err, "the hostile registry's exchange at %s should reach the realm and fail", u)

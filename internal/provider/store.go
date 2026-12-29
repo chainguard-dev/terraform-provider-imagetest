@@ -8,14 +8,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math/big"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth"
@@ -250,18 +252,6 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get entrypoint index manifest: %w", err)
 	}
-	// A reference pinned by digest stays as written: Digest computes
-	// SHA-256, and an index pinned by its SHA-512 digest may be served
-	// under no other reference.
-	index, pinned := eref.(name.Digest)
-	if !pinned {
-		idigest, err := eidx.Digest()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get entrypoint index digest: %w", err)
-		}
-		index = eref.Context().Digest(idigest.String())
-	}
-
 	players := make(map[string][]v1.Layer)
 	for _, m := range emfst.Manifests {
 		img, err := eidx.Image(m.Digest)
@@ -289,8 +279,8 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 		}
 
 		// Each layer keeps its descriptor from the child manifest Configure
-		// verified, and the child and index it came from by digest, so a
-		// later read opens the same bytes (see contextLayer).
+		// verified, so a later read opens the same bytes without reading
+		// the index or the child again (see contextLayer).
 		mf, err := img.Manifest()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get entrypoint manifest for %s: %w", m.Platform, err)
@@ -308,7 +298,7 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 			if j < 0 {
 				return nil, fmt.Errorf("entrypoint layer %s is not in its manifest for %s", d, m.Platform)
 			}
-			fl[i] = &entrypointLayer{MountableLayer: ml, desc: mf.Layers[j], index: index, child: m.Digest}
+			fl[i] = &entrypointLayer{MountableLayer: ml, desc: mf.Layers[j]}
 		}
 
 		players[m.Platform.Architecture] = fl
@@ -339,7 +329,7 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 			continue
 		}
 		out = append(out, &remote.MountableLayer{
-			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, index: el.index, child: el.child, opts: opts},
+			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, ctx: ctx, opts: opts},
 			Reference: el.Reference,
 		})
 	}
@@ -347,114 +337,215 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 }
 
 // entrypointLayer is a stored entrypoint layer with its descriptor from the
-// child manifest Configure verified, and that child and its index by
-// digest. go-containerregistry mounts only a *remote.MountableLayer, which
-// this embeds but is not, so a push takes the layers from
-// entrypointLayersUnder, which wraps each in one.
+// child manifest Configure verified. go-containerregistry mounts only a
+// *remote.MountableLayer, which this embeds but is not, so a push takes the
+// layers from entrypointLayersUnder, which wraps each in one.
 type entrypointLayer struct {
 	*remote.MountableLayer
-	desc  v1.Descriptor
-	index name.Digest
-	child v1.Hash
+	desc v1.Descriptor
 }
 
-// contextLayer is a stored entrypoint layer that opens its blob with opts,
-// which carry the reading resource's context, from desc, its descriptor in
-// the manifest Configure verified, as Configure would have:
+// contextLayer is a stored entrypoint layer that opens its blob under ctx,
+// the reading resource's context (opts carry it too), from desc, its
+// descriptor in the manifest Configure verified, as go-containerregistry
+// opened it then:
 //   - bytes the descriptor carries inline (data), checked against its
 //     digest and size, with no request;
-//   - otherwise, with no urls, the blob from repo by its digest, which
-//     go-containerregistry verifies; the index and child manifest aren't
-//     read again, so a tag that moved on and an index the registry pruned
-//     since don't matter;
-//   - with urls, the layer from the child manifest by digest, so its urls
-//     serve it when the registry doesn't host the blob, falling back to the
-//     child inside index (by the digest Configure read or was pinned to)
-//     for a registry that serves the child only there.
+//   - otherwise the blob from repo by its digest, which go-containerregistry
+//     verifies, and if that fails, each of the descriptor's urls in turn,
+//     with go-containerregistry's checks (see openForeignLayer).
 //
-// The layer is opened once and kept: go-containerregistry reads it again
-// for a retry or a redirected upload (GetBody), and the reads run under the
-// same resource's context.
+// Neither the index nor the child manifest is read again, so a tag that
+// moved on, an index the registry pruned since, or a child it served only
+// inside that index don't matter. Each read opens the blob afresh, so a
+// failed read (a cancelled context, a registry error) isn't kept for the
+// retry go-containerregistry makes, or for a redirected upload's GetBody.
 type contextLayer struct {
 	v1.Layer
-	repo  name.Repository
-	desc  v1.Descriptor
-	index name.Digest
-	child v1.Hash
-	opts  []remote.Option
-
-	once   sync.Once
-	opened v1.Layer
-	err    error
+	repo name.Repository
+	desc v1.Descriptor
+	ctx  context.Context
+	opts []remote.Option
 }
 
-func (l *contextLayer) open() (v1.Layer, error) {
-	l.once.Do(func() {
-		switch {
-		case l.desc.Data != nil:
-			l.opened, l.err = inlineLayer(l.desc)
-		case len(l.desc.URLs) == 0:
-			l.opened, l.err = remote.Layer(l.repo.Digest(l.desc.Digest.String()), l.opts...)
-		default:
-			img, err := remote.Image(l.repo.Digest(l.child.String()), l.opts...)
-			if err != nil {
-				idx, ierr := remote.Index(l.index, l.opts...)
-				if ierr != nil {
-					l.err = errors.Join(err, ierr)
-					return
-				}
-				if img, ierr = idx.Image(l.child); ierr != nil {
-					l.err = errors.Join(err, ierr)
-					return
-				}
-			}
-			l.opened, l.err = img.LayerByDigest(l.desc.Digest)
+// openBlob opens the layer's compressed bytes, verified against desc.
+func (l *contextLayer) openBlob() (io.ReadCloser, error) {
+	d := l.desc
+	if d.Data != nil {
+		if err := checkInline(d); err != nil {
+			return nil, err
 		}
-	})
-	return l.opened, l.err
+		return io.NopCloser(bytes.NewReader(d.Data)), nil
+	}
+	rl, err := remote.Layer(l.repo.Digest(d.Digest.String()), l.opts...)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := rl.Compressed()
+	if err == nil || len(d.URLs) == 0 {
+		return rc, err
+	}
+	errs := []error{err}
+	insecure := l.repo.Scheme() == "http"
+	for _, u := range d.URLs {
+		rc, err := openForeignLayer(l.ctx, u, d, insecure)
+		if err == nil {
+			return rc, nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, errors.Join(errs...)
 }
 
-// inlineLayer is the layer whose bytes d carries inline (data), once they
-// match d's digest and size.
-func inlineLayer(d v1.Descriptor) (v1.Layer, error) {
+// checkInline reports whether d's inline data (its data member) matches its
+// size and digest.
+func checkInline(d v1.Descriptor) error {
 	if int64(len(d.Data)) != d.Size {
-		return nil, fmt.Errorf("entrypoint layer %s: its inline data is %d bytes, not %d", d.Digest, len(d.Data), d.Size)
+		return fmt.Errorf("entrypoint layer %s: its inline data is %d bytes, not %d", d.Digest, len(d.Data), d.Size)
 	}
 	h, err := v1.Hasher(d.Digest.Algorithm)
 	if err != nil {
-		return nil, fmt.Errorf("entrypoint layer %s: %w", d.Digest, err)
+		return fmt.Errorf("entrypoint layer %s: %w", d.Digest, err)
 	}
 	h.Write(d.Data)
 	if got := hex.EncodeToString(h.Sum(nil)); got != d.Digest.Hex {
-		return nil, fmt.Errorf("entrypoint layer %s: its inline data has digest %s:%s", d.Digest, d.Digest.Algorithm, got)
+		return fmt.Errorf("entrypoint layer %s: its inline data has digest %s:%s", d.Digest, d.Digest.Algorithm, got)
 	}
-	return partial.CompressedToLayer(inlineCompressed{d})
+	return nil
 }
 
-// inlineCompressed serves a descriptor's inline data as a compressed layer.
-type inlineCompressed struct{ d v1.Descriptor }
-
-func (c inlineCompressed) Compressed() (io.ReadCloser, error) {
-	return io.NopCloser(bytes.NewReader(c.d.Data)), nil
-}
-func (c inlineCompressed) Digest() (v1.Hash, error)            { return c.d.Digest, nil }
-func (c inlineCompressed) Size() (int64, error)                { return c.d.Size, nil }
-func (c inlineCompressed) MediaType() (types.MediaType, error) { return c.d.MediaType, nil }
-
-func (l *contextLayer) Compressed() (io.ReadCloser, error) {
-	rl, err := l.open()
+// openForeignLayer opens d's blob from rawURL, one of its urls, with the
+// checks go-containerregistry applies to a foreign layer URL when it reads
+// one (remote.fetcher.fetchForeignBlobURL): https only, or http for a
+// registry served over it; no private, loopback, link-local or unspecified
+// address, at every redirect too; a 200; and bytes that match d's size and
+// digest. Errors name the URL without its query, which may carry a signed
+// storage token.
+func openForeignLayer(ctx context.Context, rawURL string, d v1.Descriptor, insecure bool) (io.ReadCloser, error) {
+	u, err := url.Parse(rawURL)
 	if err != nil {
+		return nil, fmt.Errorf("entrypoint layer %s: parsing one of its urls: %w", d.Digest, registrytransport.RedactURLQueries(err))
+	}
+	if err := checkForeignURL(u, insecure); err != nil {
 		return nil, err
 	}
-	return rl.Compressed()
+	client := &http.Client{
+		Transport: registryTransport,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			return checkForeignURL(req.URL, insecure)
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint layer %s from %s: %w", d.Digest, urlWithoutQuery(u), registrytransport.RedactURLQueries(err))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint layer %s from %s: %w", d.Digest, urlWithoutQuery(u), registrytransport.RedactURLQueries(err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, urlWithoutQuery(u), resp.Status)
+	}
+	h, err := v1.Hasher(d.Digest.Algorithm)
+	if err != nil {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("entrypoint layer %s: %w", d.Digest, err)
+	}
+	return &verifiedBlob{r: io.LimitReader(resp.Body, d.Size+1), c: resp.Body, h: h, d: d}, nil
+}
+
+// checkForeignURL is go-containerregistry's foreign layer URL check
+// (remote.validateForeignURL): an https URL, or http where the registry is
+// served over it, whose host is not a private, loopback, link-local or
+// unspecified IP address. A host whose last label starts with a digit but
+// that doesn't parse as an IP address (0x7f.1, 2130706433 say) is refused
+// too: no top-level domain starts with one, and some resolvers read such a
+// name as an IPv4 address in a legacy form.
+func checkForeignURL(u *url.URL, insecure bool) error {
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !insecure {
+			return fmt.Errorf("foreign layer URL %s: plain http is allowed only for a registry served over it; use https", urlWithoutQuery(u))
+		}
+	default:
+		return fmt.Errorf("foreign layer URL %s: scheme %q is not allowed; use https", urlWithoutQuery(u), u.Scheme)
+	}
+	host, _, _ := strings.Cut(u.Hostname(), "%")
+	if a, err := netip.ParseAddr(host); err == nil {
+		a = a.Unmap()
+		if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() {
+			return fmt.Errorf("foreign layer URL %s: its host is a private, loopback, link-local or unspecified address", urlWithoutQuery(u))
+		}
+		return nil
+	}
+	last := strings.TrimSuffix(host, ".")
+	last = last[strings.LastIndex(last, ".")+1:]
+	if last == "" || (last[0] >= '0' && last[0] <= '9') {
+		return fmt.Errorf("foreign layer URL %s: its host is not a valid name or IP address", urlWithoutQuery(u))
+	}
+	return nil
+}
+
+// urlWithoutQuery is u's scheme, host and path, without its query or
+// fragment, for an error message.
+func urlWithoutQuery(u *url.URL) string {
+	v := *u
+	v.User, v.RawQuery, v.ForceQuery, v.Fragment, v.RawFragment = nil, "", false, "", ""
+	return v.String()
+}
+
+// verifiedBlob reads a foreign layer's body and fails the read that ends it
+// unless the bytes match d's size and digest, as go-containerregistry's
+// verify.ReadCloser does. r is limited to one byte over d's size.
+type verifiedBlob struct {
+	r io.Reader
+	c io.Closer
+	h hash.Hash
+	n int64
+	d v1.Descriptor
+}
+
+func (v *verifiedBlob) Read(p []byte) (int, error) {
+	n, err := v.r.Read(p)
+	v.h.Write(p[:n])
+	v.n += int64(n)
+	if v.n > v.d.Size {
+		return n, fmt.Errorf("entrypoint layer %s: its foreign URL served over %d bytes", v.d.Digest, v.d.Size)
+	}
+	if err == io.EOF {
+		if v.n != v.d.Size {
+			return n, fmt.Errorf("entrypoint layer %s: its foreign URL served %d bytes, not %d", v.d.Digest, v.n, v.d.Size)
+		}
+		if got := hex.EncodeToString(v.h.Sum(nil)); got != v.d.Digest.Hex {
+			return n, fmt.Errorf("entrypoint layer %s: its foreign URL served digest %s:%s", v.d.Digest, v.d.Digest.Algorithm, got)
+		}
+	}
+	return n, err
+}
+
+func (v *verifiedBlob) Close() error { return v.c.Close() }
+
+// descBlob serves openBlob's bytes as a compressed layer with desc's digest,
+// size and media type, so Uncompressed decompresses what Compressed reads.
+type descBlob struct{ l *contextLayer }
+
+func (b descBlob) Compressed() (io.ReadCloser, error)  { return b.l.openBlob() }
+func (b descBlob) Digest() (v1.Hash, error)            { return b.l.desc.Digest, nil }
+func (b descBlob) Size() (int64, error)                { return b.l.desc.Size, nil }
+func (b descBlob) MediaType() (types.MediaType, error) { return b.l.desc.MediaType, nil }
+
+func (l *contextLayer) Compressed() (io.ReadCloser, error) {
+	return l.openBlob()
 }
 
 func (l *contextLayer) Uncompressed() (io.ReadCloser, error) {
-	rl, err := l.open()
+	cl, err := partial.CompressedToLayer(descBlob{l})
 	if err != nil {
 		return nil, err
 	}
-	return rl.Uncompressed()
+	return cl.Uncompressed()
 }
 
 // entrypointLayerRoots are the only paths the entrypoint is allowed to

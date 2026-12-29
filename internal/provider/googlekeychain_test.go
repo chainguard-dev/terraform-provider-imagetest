@@ -219,18 +219,20 @@ func TestCoalescedAuthCancelledCallers(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	coalesced.mu.Lock()
+	call := coalesced.call
+	coalesced.mu.Unlock()
+	if call == nil {
+		t.Fatal("the shared token call should still be under way while its token source blocks")
+	}
 	close(src.release)
 	// Wait for the shared call to finish, so the fresh caller below can't
-	// join it; then give any token call a cancelled caller left queued
-	// time to run.
-	for {
-		coalesced.mu.Lock()
-		running := coalesced.call != nil
-		coalesced.mu.Unlock()
-		if !running {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	// join it (it starts a fresh call, which the assertions below check);
+	// then give any token call a cancelled caller left queued time to run.
+	select {
+	case <-call.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shared token call never finished after its token source returned")
 	}
 	time.Sleep(200 * time.Millisecond)
 	if n := src.calls.Load(); n != 1 {
