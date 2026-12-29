@@ -764,7 +764,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if g.isTokenRequest(req) {
 		return tokenResponse(req, resp, g.crossHost)
 	}
-	if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(req.Method, resp.StatusCode) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && !writeAccepted(req, resp.StatusCode) {
 		// A push's upload goes to the Location the registry's upload
 		// initiation answered with (go-containerregistry's PATCH and
 		// commit PUT, each a fresh request), which can be a signed object
@@ -788,16 +788,22 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // writeAccepted reports whether code is one go-containerregistry accepts
-// for a write with method that carries a query: 201 Created or 202
-// Accepted for an upload's initiation or mount (POST), those or 204 No
-// Content for its PATCH, and only 201 for its commit PUT (remote.writer).
-// It reads none of their bodies.
-func writeAccepted(method string, code int) bool {
-	switch method {
+// for req, a write that carries a query: 201 Created or 202 Accepted for an
+// upload's initiation or mount (POST), those or 204 No Content for its
+// PATCH, 200 OK, 201 or 202 for a manifest PUT a redirect sent there (its
+// chain began at /v2/<name>/manifests/<ref>), and only 201 for an upload's
+// commit PUT (remote.writer). It reads none of their bodies.
+func writeAccepted(req *http.Request, code int) bool {
+	switch req.Method {
 	case http.MethodPost:
 		return code == http.StatusCreated || code == http.StatusAccepted
 	case http.MethodPatch:
 		return code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusNoContent
+	case http.MethodPut:
+		if isManifestRequest(req) {
+			return code == http.StatusOK || code == http.StatusCreated || code == http.StatusAccepted
+		}
+		return code == http.StatusCreated
 	default:
 		return code == http.StatusCreated
 	}
@@ -963,12 +969,16 @@ const maxTokenResponseBytes = 1 << 20
 // request's retry when it answers that request's challenge (issued).
 //
 // A 200 whose body isn't a JSON object passes unchanged, unread past its
-// first bytes, whatever its size: it carries no token, and
-// go-containerregistry's decoding error for it quotes at most one
-// character. isTokenRequest tells a token GET by its URL alone, and a
-// registry can name a URL as its realm that also serves a blob, a foreign
-// layer's say, with scope and service in its query; that blob's bytes
-// reach the client whole.
+// first bytes, whatever its size, and so does one that starts like an
+// object but isn't valid JSON within the bytes read: it carries no token,
+// and go-containerregistry's decoding error for it quotes at most one
+// character. isTokenRequest tells a token GET by its URL alone (the
+// client marks its token requests only with a context key internal to
+// it, and sends them and a foreign layer's GET through the same
+// transport), and a registry can name a URL as its realm that also serves
+// a blob, a foreign layer's say, with scope and service in its query; that
+// blob's bytes reach the client whole. A layer is gzip, zstd or tar, none
+// of which is JSON.
 func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostTokens) (*http.Response, error) {
 	// A redirect net/http follows, its Location already checked: the body
 	// is discarded unread, so it is replaced unread, whatever its size.
@@ -987,10 +997,20 @@ func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostT
 		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
-	_ = resp.Body.Close()
 	if err != nil {
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("reading the token response from %s (status %d): %w", guardOrigin(req.URL), resp.StatusCode, redactURLQueries(err))
 	}
+	// A 200 whose body isn't JSON (a tar whose first entry's name starts
+	// with '{' has a NUL within its first 100 bytes) passes whole.
+	if resp.StatusCode == http.StatusOK && notJSON(raw) {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+		return resp, nil
+	}
+	_ = resp.Body.Close()
 	if len(raw) > maxTokenResponseBytes {
 		return nil, fmt.Errorf("refusing the token response from %s (status %d): it is over %d bytes", guardOrigin(req.URL), resp.StatusCode, maxTokenResponseBytes)
 	}
@@ -1011,13 +1031,23 @@ func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostT
 	return resp, nil
 }
 
+// notJSON reports whether raw, a body or its first bytes, has a JSON syntax
+// error: a truncated object is not one, so a token response over
+// maxTokenResponseBytes is still refused rather than passed.
+func notJSON(raw []byte) bool {
+	var v json.RawMessage
+	var se *json.SyntaxError
+	return errors.As(json.NewDecoder(bytes.NewReader(raw)).Decode(&v), &se) ||
+		(len(raw) <= maxTokenResponseBytes && !json.Valid(raw))
+}
+
 // tokenSniffBytes bounds the leading whitespace startsJSONObject skips.
 const tokenSniffBytes = 4096
 
 // startsJSONObject reports whether br's first byte after JSON whitespace,
 // within tokenSniffBytes, is '{', reading nothing from br (it peeks). A body
 // that is empty, or all whitespace that far, counts as one, so tokenResponse
-// still reads and replaces it.
+// still reads it.
 func startsJSONObject(br *bufio.Reader) bool {
 	// Peek returns what it could read on a short body, with its error.
 	b, _ := br.Peek(tokenSniffBytes)
@@ -1294,11 +1324,14 @@ func guardOrigin(u *url.URL) string {
 }
 
 // isLoopback reports whether host is localhost, a *.localhost name (RFC
-// 6761 reserves both for loopback) or a loopback address. The transport
+// 6761 reserves both for loopback), either with a trailing root dot, or a
+// loopback address. The transport
 // under the guard (registrytransport.New) dials plain HTTP only to an
 // address that is loopback once resolved, whatever the name.
 func isLoopback(host string) bool {
-	if h := strings.ToLower(host); h == "localhost" || strings.HasSuffix(h, ".localhost") {
+	// A fully qualified name's one root dot ("localhost.") names the same
+	// host.
+	if h := strings.TrimSuffix(strings.ToLower(host), "."); h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)

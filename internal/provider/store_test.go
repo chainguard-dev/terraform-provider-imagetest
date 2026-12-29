@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +31,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/stretchr/testify/assert"
@@ -493,6 +496,94 @@ func TestEntrypointLayersOutliveConfigure(t *testing.T) {
 	require.NoError(t, push(entrypointLayersUnder(t.Context(), stored, store.ropts), "under"))
 }
 
+// TestEntrypointLayersWithoutTheirIndex is TestEntrypointLayersOutliveConfigure
+// with an entrypoint index the source no longer serves once Configure has
+// read it: the tag moved on and the registry pruned the old index, or the
+// index was pinned by a SHA-512 digest, the only reference it is served
+// under. The push to a registry without the layer reads the blob by its
+// digest from the descriptor Configure verified, not the index again.
+func TestEntrypointLayersWithoutTheirIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sha512 bool
+	}{
+		{name: "pruned after Configure"},
+		{name: "pinned by SHA-512", sha512: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quiet := registry.Logger(log.New(io.Discard, "", 0))
+			reg := registry.New(quiet)
+			var pruned atomic.Bool
+			var idxSHA256, idxSHA512 string
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				p := r.URL.Path
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					reg.ServeHTTP(w, r)
+					return
+				}
+				switch {
+				case tc.sha512 && strings.HasSuffix(p, "/manifests/"+idxSHA512) && !pruned.Load():
+					r.URL.Path = strings.TrimSuffix(p, idxSHA512) + "hidden"
+				case strings.HasSuffix(p, "/manifests/hidden"), strings.HasSuffix(p, "/manifests/"+idxSHA256),
+					pruned.Load() && strings.HasSuffix(p, "/manifests/"+idxSHA512), pruned.Load() && strings.HasSuffix(p, "/manifests/latest"):
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				reg.ServeHTTP(w, r)
+			}))
+			defer src.Close()
+			dst := httptest.NewServer(registry.New(quiet))
+			defer dst.Close()
+
+			img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64", RootFS: v1.RootFS{Type: "layers"}})
+			require.NoError(t, err)
+			img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
+			require.NoError(t, err)
+			idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+				Add:      img,
+				Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
+			})
+			repo, err := name.NewRepository(strings.TrimPrefix(src.URL, "http://") + "/entrypoint")
+			require.NoError(t, err)
+			raw, err := idx.RawManifest()
+			require.NoError(t, err)
+			d256, err := idx.Digest()
+			require.NoError(t, err)
+			sum := sha512.Sum512(raw)
+			idxSHA512 = "sha512:" + hex.EncodeToString(sum[:])
+			ref := repo.Tag("latest").String()
+			if tc.sha512 {
+				require.NoError(t, remote.WriteIndex(repo.Tag("hidden"), idx))
+				idxSHA256 = d256.String()
+				ref = repo.Digest(idxSHA512).String()
+			} else {
+				require.NoError(t, remote.WriteIndex(repo.Tag("latest"), idx))
+			}
+			t.Setenv("IMAGETEST_ENTRYPOINT_REF", ref)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			store, err := newProviderStore(ctx, name.Repository{}, providerKeychain(authn.NewMultiKeychain()))
+			require.NoError(t, err)
+			cancel()
+			stored := store.entrypointLayers["amd64"]
+			require.Len(t, stored, 1)
+			if tc.sha512 {
+				el, ok := stored[0].(*entrypointLayer)
+				require.True(t, ok, "the stored layer should be a remote one")
+				require.Equal(t, idxSHA512, el.index.DigestStr(), "a pinned index should keep its own digest")
+			}
+			idxSHA256 = d256.String()
+			pruned.Store(true)
+
+			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.ropts)...)
+			require.NoError(t, err)
+			dref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:pruned")
+			require.NoError(t, err)
+			require.NoError(t, remote.Write(dref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...))
+		})
+	}
+}
+
 // rawManifest is a manifest to remote.Put as its bytes.
 type rawManifest struct {
 	raw []byte
@@ -698,10 +789,15 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 		// signed has the upload start at a URL with a query, and the
 		// registry's 307 to the object store cut its body short.
 		signed bool
+		// manifestRedirect has the registry answer the manifest PUT with a
+		// 307 to a signed object store URL, which accepts it with a 200
+		// whose body is cut short.
+		manifestRedirect bool
 	}{
 		{name: "redirected"},
 		{name: "a temporary upload error restarts it", failFirst: true},
 		{name: "a signed start, its redirect's body cut short", signed: true},
+		{name: "a redirected manifest PUT, its 200's body cut short", manifestRedirect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
@@ -710,7 +806,20 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 				srv      *httptest.Server
 				failed   atomic.Bool
 			)
+			var manifestStored atomic.Bool
 			storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/manifests/") && r.URL.Query().Get("X-Amz-Signature") != "" {
+					if _, err := io.ReadAll(r.Body); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					manifestStored.Store(true)
+					// Promise more body than is sent: reading it fails.
+					w.Header().Set("Content-Length", "64")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "short")
+					return
+				}
 				if r.Method != http.MethodPatch || r.URL.Query().Get("X-Amz-Signature") == "" {
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -771,6 +880,11 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusCreated)
 				case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/"):
+					if tc.manifestRedirect {
+						w.Header().Set("Location", storage.URL+"/manifests/tests?X-Amz-Signature=synthetic")
+						w.WriteHeader(http.StatusTemporaryRedirect)
+						return
+					}
 					w.WriteHeader(http.StatusCreated)
 				default:
 					w.WriteHeader(http.StatusNotFound)
@@ -788,6 +902,9 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 			assert.Len(t, uploaded, 2, "the layer and config should both reach the object store")
 			if tc.failFirst {
 				assert.True(t, failed.Load(), "the first upload should have failed and been restarted")
+			}
+			if tc.manifestRedirect {
+				assert.True(t, manifestStored.Load(), "the manifest should follow the redirect to the object store")
 			}
 		})
 	}
@@ -833,9 +950,20 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	foreignBytes, err := io.ReadAll(frc)
 	require.NoError(t, err)
 	require.NoError(t, frc.Close())
+	// OCI uncompressed nondistributable layers too, plain tars whose first
+	// entry's name starts with '{', so their bodies start like a JSON
+	// object: a small one, and one over the token response limit.
+	brace := map[string][]byte{
+		"/brace-small.tar": rawTar(t, "{file", []byte("x")),
+		"/brace-large.tar": rawTar(t, "{metadata", bytes.Repeat([]byte("y"), 2<<20)),
+	}
 	layers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/foreign.tar.gz" {
 			_, _ = w.Write(foreignBytes)
+			return
+		}
+		if b, ok := brace[r.URL.Path]; ok {
+			_, _ = w.Write(b)
 			return
 		}
 		_, _ = io.WriteString(w, layerBytes)
@@ -861,7 +989,7 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	t.Cleanup(hostile.Close)
 	href, err := name.ParseReference(strings.TrimPrefix(hostile.URL, "http://") + "/a:latest")
 	require.NoError(t, err)
-	for _, u := range []string{manifestURL, layersURL + "/base.tar.gz", layersURL + "/foreign.tar.gz"} {
+	for _, u := range []string{manifestURL, layersURL + "/base.tar.gz", layersURL + "/foreign.tar.gz", layersURL + "/brace-small.tar", layersURL + "/brace-large.tar"} {
 		realm.Store(&u)
 		_, err := remote.Get(href, opts...)
 		require.Error(t, err, "the hostile registry's exchange at %s should reach the realm and fail", u)
@@ -885,6 +1013,29 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	require.NoError(t, flrc.Close())
 	assert.Equal(t, foreignBytes, fread, "the foreign layer should keep its body")
 
+	for path, b := range brace {
+		bl := static.NewLayer(b, types.OCIUncompressedRestrictedLayer)
+		bd, err := bl.Digest()
+		require.NoError(t, err)
+		bds := bd.String()
+		foreignBlob.Store(&bds)
+		bimg, err := mutate.Append(img, mutate.Addendum{Layer: bl, URLs: []string{layersURL + path + "?service=registry&scope=blob.read"}, MediaType: types.OCIUncompressedRestrictedLayer})
+		require.NoError(t, err)
+		bref, err := name.ParseReference(host + "/brace:" + strings.Trim(strings.TrimSuffix(path, ".tar"), "/"))
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(bref, bimg, opts...))
+		bgot, err := remote.Image(bref, opts...)
+		require.NoError(t, err)
+		bgl, err := bgot.LayerByDigest(bd)
+		require.NoError(t, err)
+		brc, err := bgl.Compressed()
+		require.NoError(t, err)
+		bread, err := io.ReadAll(brc)
+		require.NoError(t, err, "the uncompressed layer %s read from its URL should pass its digest check", path)
+		require.NoError(t, brc.Close())
+		assert.Equal(t, b, bread, "the uncompressed layer %s should keep its body", path)
+	}
+
 	got, err := remote.Image(oref, opts...)
 	require.NoError(t, err, "the other registry's manifest should keep its body")
 	_, err = got.Manifest()
@@ -896,6 +1047,18 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	b, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	assert.Equal(t, layerBytes, string(b), "the foreign layer should keep its body")
+}
+
+// rawTar is an uncompressed tar of one file, name, holding body.
+func rawTar(t *testing.T, name string, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}))
+	_, err := tw.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	return buf.Bytes()
 }
 
 // localhostURL names u, an httptest server's URL, by localhost rather than

@@ -2,8 +2,10 @@ package provider
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +25,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"golang.org/x/oauth2"
 )
 
@@ -246,11 +250,17 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get entrypoint index manifest: %w", err)
 	}
-	idigest, err := eidx.Digest()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get entrypoint index digest: %w", err)
+	// A reference pinned by digest stays as written: Digest computes
+	// SHA-256, and an index pinned by its SHA-512 digest may be served
+	// under no other reference.
+	index, pinned := eref.(name.Digest)
+	if !pinned {
+		idigest, err := eidx.Digest()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get entrypoint index digest: %w", err)
+		}
+		index = eref.Context().Digest(idigest.String())
 	}
-	index := eref.Context().Digest(idigest.String())
 
 	players := make(map[string][]v1.Layer)
 	for _, m := range emfst.Manifests {
@@ -278,14 +288,27 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 			}
 		}
 
-		// Each layer keeps the index it came from, by digest, so a later read
-		// reopens it as Configure did: through the index, whose descriptor may
-		// carry the child manifest inline (data), and the child's own
-		// descriptor (see contextLayer).
+		// Each layer keeps its descriptor from the child manifest Configure
+		// verified, and the child and index it came from by digest, so a
+		// later read opens the same bytes (see contextLayer).
+		mf, err := img.Manifest()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get entrypoint manifest for %s: %w", m.Platform, err)
+		}
 		for i, l := range fl {
-			if ml, ok := l.(*remote.MountableLayer); ok {
-				fl[i] = &entrypointLayer{MountableLayer: ml, index: index, child: m.Digest}
+			ml, ok := l.(*remote.MountableLayer)
+			if !ok {
+				continue
 			}
+			d, err := l.Digest()
+			if err != nil {
+				return nil, fmt.Errorf("failed to get entrypoint layer digest for %s: %w", m.Platform, err)
+			}
+			j := slices.IndexFunc(mf.Layers, func(ld v1.Descriptor) bool { return ld.Digest == d })
+			if j < 0 {
+				return nil, fmt.Errorf("entrypoint layer %s is not in its manifest for %s", d, m.Platform)
+			}
+			fl[i] = &entrypointLayer{MountableLayer: ml, desc: mf.Layers[j], index: index, child: m.Digest}
 		}
 
 		players[m.Platform.Architecture] = fl
@@ -304,10 +327,8 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 // with the layers to a registry that has no copy of them. Each layer keeps
 // its digest, diff ID, size and media type, read during Configure, and stays
 // a remote.MountableLayer, so a push to the entrypoint's registry still
-// mounts it instead of uploading it. A read reopens the layer through its
-// index and image, by digest, so the index descriptor's inline child
-// manifest and the layer descriptor's inline data and urls serve it as they
-// did during Configure (see contextLayer).
+// mounts it instead of uploading it. A read opens the bytes from the layer's
+// descriptor in the manifest Configure verified (see contextLayer).
 func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option) []v1.Layer {
 	opts := append(slices.Clip(ropts), remote.WithContext(ctx))
 	out := make([]v1.Layer, 0, len(layers))
@@ -318,39 +339,46 @@ func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remot
 			continue
 		}
 		out = append(out, &remote.MountableLayer{
-			Layer:     &contextLayer{Layer: el.Layer, index: el.index, child: el.child, opts: opts},
+			Layer:     &contextLayer{Layer: el.Layer, repo: el.Reference.Context(), desc: el.desc, index: el.index, child: el.child, opts: opts},
 			Reference: el.Reference,
 		})
 	}
 	return out
 }
 
-// entrypointLayer is a stored entrypoint layer with the index, by digest,
-// and the child manifest digest it was read through. go-containerregistry
-// mounts only a *remote.MountableLayer, which this embeds but is not, so a
-// push takes the layers from entrypointLayersUnder, which wraps each in one.
+// entrypointLayer is a stored entrypoint layer with its descriptor from the
+// child manifest Configure verified, and that child and its index by
+// digest. go-containerregistry mounts only a *remote.MountableLayer, which
+// this embeds but is not, so a push takes the layers from
+// entrypointLayersUnder, which wraps each in one.
 type entrypointLayer struct {
 	*remote.MountableLayer
+	desc  v1.Descriptor
 	index name.Digest
 	child v1.Hash
 }
 
 // contextLayer is a stored entrypoint layer that opens its blob with opts,
-// which carry the reading resource's context. It reopens index, the
-// entrypoint index it came from by digest, takes child from it as Configure
-// did (from the index descriptor's inline data when it has any, so a
-// registry that serves the child only inside the index still works), and
-// takes the layer from that image's manifest rather than reading the blob by
-// digest alone (remote.Layer): a layer whose descriptor carries its bytes
-// inline (data) or a urls fallback reads as it did during Configure, from a
-// registry that serves the manifest without hosting the blob too. The index
-// is read by digest, so the bytes are the ones Configure verified.
+// which carry the reading resource's context, from desc, its descriptor in
+// the manifest Configure verified, as Configure would have:
+//   - bytes the descriptor carries inline (data), checked against its
+//     digest and size, with no request;
+//   - otherwise, with no urls, the blob from repo by its digest, which
+//     go-containerregistry verifies; the index and child manifest aren't
+//     read again, so a tag that moved on and an index the registry pruned
+//     since don't matter;
+//   - with urls, the layer from the child manifest by digest, so its urls
+//     serve it when the registry doesn't host the blob, falling back to the
+//     child inside index (by the digest Configure read or was pinned to)
+//     for a registry that serves the child only there.
 //
 // The layer is opened once and kept: go-containerregistry reads it again
 // for a retry or a redirected upload (GetBody), and the reads run under the
 // same resource's context.
 type contextLayer struct {
 	v1.Layer
+	repo  name.Repository
+	desc  v1.Descriptor
 	index name.Digest
 	child v1.Hash
 	opts  []remote.Option
@@ -362,25 +390,56 @@ type contextLayer struct {
 
 func (l *contextLayer) open() (v1.Layer, error) {
 	l.once.Do(func() {
-		d, err := l.Digest()
-		if err != nil {
-			l.err = err
-			return
+		switch {
+		case l.desc.Data != nil:
+			l.opened, l.err = inlineLayer(l.desc)
+		case len(l.desc.URLs) == 0:
+			l.opened, l.err = remote.Layer(l.repo.Digest(l.desc.Digest.String()), l.opts...)
+		default:
+			img, err := remote.Image(l.repo.Digest(l.child.String()), l.opts...)
+			if err != nil {
+				idx, ierr := remote.Index(l.index, l.opts...)
+				if ierr != nil {
+					l.err = errors.Join(err, ierr)
+					return
+				}
+				if img, ierr = idx.Image(l.child); ierr != nil {
+					l.err = errors.Join(err, ierr)
+					return
+				}
+			}
+			l.opened, l.err = img.LayerByDigest(l.desc.Digest)
 		}
-		idx, err := remote.Index(l.index, l.opts...)
-		if err != nil {
-			l.err = err
-			return
-		}
-		img, err := idx.Image(l.child)
-		if err != nil {
-			l.err = err
-			return
-		}
-		l.opened, l.err = img.LayerByDigest(d)
 	})
 	return l.opened, l.err
 }
+
+// inlineLayer is the layer whose bytes d carries inline (data), once they
+// match d's digest and size.
+func inlineLayer(d v1.Descriptor) (v1.Layer, error) {
+	if int64(len(d.Data)) != d.Size {
+		return nil, fmt.Errorf("entrypoint layer %s: its inline data is %d bytes, not %d", d.Digest, len(d.Data), d.Size)
+	}
+	h, err := v1.Hasher(d.Digest.Algorithm)
+	if err != nil {
+		return nil, fmt.Errorf("entrypoint layer %s: %w", d.Digest, err)
+	}
+	h.Write(d.Data)
+	if got := hex.EncodeToString(h.Sum(nil)); got != d.Digest.Hex {
+		return nil, fmt.Errorf("entrypoint layer %s: its inline data has digest %s:%s", d.Digest, d.Digest.Algorithm, got)
+	}
+	return partial.CompressedToLayer(inlineCompressed{d})
+}
+
+// inlineCompressed serves a descriptor's inline data as a compressed layer.
+type inlineCompressed struct{ d v1.Descriptor }
+
+func (c inlineCompressed) Compressed() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(c.d.Data)), nil
+}
+func (c inlineCompressed) Digest() (v1.Hash, error)            { return c.d.Digest, nil }
+func (c inlineCompressed) Size() (int64, error)                { return c.d.Size, nil }
+func (c inlineCompressed) MediaType() (types.MediaType, error) { return c.d.MediaType, nil }
 
 func (l *contextLayer) Compressed() (io.ReadCloser, error) {
 	rl, err := l.open()
