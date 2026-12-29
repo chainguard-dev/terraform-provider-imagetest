@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -417,11 +419,12 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 // registryReadTransport is the transport go-containerregistry reads a
 // layer through with the provider's registry options (remote.makeOptions):
 // registryTransport, retried with remote's default backoff on its default
-// retryable statuses and temporary errors, with the provider's user agent.
+// retryable statuses and errors (retryableRead), with the provider's user agent.
 // An entrypoint layer's reads go through it, with the registry's
 // credentials added for the registry (registryAuthTransport).
 var registryReadTransport = transport.NewUserAgent(
 	transport.NewRetry(registryTransport,
+		transport.WithRetryPredicate(retryableRead),
 		transport.WithRetryBackoff(remote.Backoff{Duration: time.Second, Factor: 3, Jitter: 0.1, Steps: 3}),
 		transport.WithRetryStatusCodes(http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
 			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 499, 522)),
@@ -457,6 +460,17 @@ func (l *contextLayer) openRegistryBlob(rt http.RoundTripper) (io.ReadCloser, er
 		return nil, fmt.Errorf("entrypoint layer %s from %s: Content-Length %d, not %d", d.Digest, l.repo.RegistryStr(), resp.ContentLength, d.Size)
 	}
 	return newVerifiedBlob(resp.Body, resp.Body, d, "the registry")
+}
+
+// retryableRead is remote's default retry predicate (go-containerregistry's
+// internal retry.IsTemporary, then its network checks): a temporary error
+// that isn't a deadline, or a connection the registry or the network
+// closed, reset or cut short.
+func retryableRead(err error) bool {
+	te, ok := err.(interface{ Temporary() bool })
+	temporary := ok && te.Temporary() && !errors.Is(err, context.DeadlineExceeded)
+	return temporary || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
 }
 
 // registryAuthTransport is registryReadTransport with repo's pull credentials
