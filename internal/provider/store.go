@@ -374,13 +374,15 @@ type contextLayer struct {
 
 // openBlob opens the layer's compressed bytes, verified against desc.
 //
-// Each source gets the transport go-containerregistry reads it with during
-// Configure: the registry's blob, and a descriptor URL on the registry's
-// origin, with repo's credentials (registryAuthTransport, which a failed
-// handshake fails); a URL on any other origin with none
-// (anonymousTransport), so a registry that is down or refuses the
-// handshake doesn't stop a URL on an object store that can still serve the
-// bytes.
+// The registry's blob and each descriptor URL are read as
+// go-containerregistry reads them during Configure: through repo's
+// registry transport with its pull credentials (registryAuthTransport),
+// which sends them only on a request to repo's registry, at every
+// redirect too. If that transport can't be had, because the registry is
+// down or refuses the handshake, the URLs are still tried, with no
+// credentials (registryReadTransport), so an object store that can serve
+// the bytes isn't skipped; a URL that needs the registry's credentials
+// fails then as it would anyway.
 func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 	d := l.desc
 	if d.Data != nil {
@@ -389,21 +391,11 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 		}
 		return io.NopCloser(bytes.NewReader(d.Data)), nil
 	}
-	var (
-		authRT   http.RoundTripper
-		authErr  error
-		authDone bool
-	)
-	auth := func() (http.RoundTripper, error) {
-		if !authDone {
-			authRT, authErr = l.registryAuthTransport()
-			authDone = true
-		}
-		return authRT, authErr
-	}
 	var errs []error
-	if rt, err := auth(); err != nil {
+	rt, err := l.registryAuthTransport()
+	if err != nil {
 		errs = append(errs, err)
+		rt = registryReadTransport
 	} else {
 		rc, err := l.openRegistryBlob(rt)
 		if err == nil {
@@ -413,14 +405,6 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 	}
 	insecure := l.repo.Scheme() == "http"
 	for _, u := range d.URLs {
-		rt := anonymousTransport
-		if l.sameOrigin(u) {
-			var err error
-			if rt, err = auth(); err != nil {
-				// Already in errs, from the registry read.
-				continue
-			}
-		}
 		rc, err := openForeignLayer(l.ctx, rt, u, d, insecure)
 		if err == nil {
 			return rc, nil
@@ -430,21 +414,18 @@ func (l *contextLayer) openBlob() (io.ReadCloser, error) {
 	return nil, errors.Join(errs...)
 }
 
-// anonymousTransport carries a request for a descriptor URL on an origin
-// other than the layer's registry: registryTransport with the provider's
-// user agent and no credentials.
-var anonymousTransport = transport.NewUserAgent(registryTransport, userAgent)
-
-// sameOrigin reports whether rawURL is on repo's registry origin (scheme
-// and host), the one go-containerregistry's transport sends repo's
-// credentials to. An unparsable URL isn't; openForeignLayer reports it.
-func (l *contextLayer) sameOrigin(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	return u.Scheme == l.repo.Scheme() && strings.EqualFold(u.Host, l.repo.RegistryStr())
-}
+// registryReadTransport is the transport go-containerregistry reads a
+// layer through with the provider's registry options (remote.makeOptions):
+// registryTransport, retried with remote's default backoff on its default
+// retryable statuses and temporary errors, with the provider's user agent.
+// An entrypoint layer's reads go through it, with the registry's
+// credentials added for the registry (registryAuthTransport).
+var registryReadTransport = transport.NewUserAgent(
+	transport.NewRetry(registryTransport,
+		transport.WithRetryBackoff(remote.Backoff{Duration: time.Second, Factor: 3, Jitter: 0.1, Steps: 3}),
+		transport.WithRetryStatusCodes(http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 499, 522)),
+	userAgent)
 
 // openRegistryBlob opens the layer's blob from repo by its digest through
 // rt, as go-containerregistry's fetcher does, and holds the response to the
@@ -478,7 +459,7 @@ func (l *contextLayer) openRegistryBlob(rt http.RoundTripper) (io.ReadCloser, er
 	return newVerifiedBlob(resp.Body, resp.Body, d, "the registry")
 }
 
-// registryAuthTransport is anonymousTransport with repo's pull credentials
+// registryAuthTransport is registryReadTransport with repo's pull credentials
 // from kc, which go-containerregistry's transport sends only on a request
 // to repo's registry, the one a descriptor URL on that origin is read with
 // during Configure (remote.fetcher.fetchForeignBlobURL).
@@ -487,7 +468,7 @@ func (l *contextLayer) registryAuthTransport() (http.RoundTripper, error) {
 	if err != nil {
 		return nil, fmt.Errorf("entrypoint layer %s: resolving credentials for %s: %w", l.desc.Digest, l.repo.RegistryStr(), err)
 	}
-	rt, err := transport.NewWithContext(l.ctx, l.repo.Registry, auth, anonymousTransport, []string{l.repo.Scope(transport.PullScope)})
+	rt, err := transport.NewWithContext(l.ctx, l.repo.Registry, auth, registryReadTransport, []string{l.repo.Scope(transport.PullScope)})
 	if err != nil {
 		return nil, registrytransport.RedactURLQueries(fmt.Errorf("entrypoint layer %s: authenticating to %s: %w", l.desc.Digest, l.repo.RegistryStr(), err))
 	}

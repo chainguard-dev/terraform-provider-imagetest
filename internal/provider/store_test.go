@@ -730,8 +730,6 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			pruned.Store(true)
 			down.Store(tc.srcDown)
 			short.Store(tc.shortBlob)
-			down.Store(tc.srcDown)
-			short.Store(tc.shortBlob)
 
 			out, err := mutate.AppendLayers(empty.Image, entrypointLayersUnder(t.Context(), stored, store.keychain)...)
 			require.NoError(t, err)
@@ -789,6 +787,42 @@ func TestContextLayerHoldsTheRegistryBlobToItsSize(t *testing.T) {
 	got, err := io.ReadAll(rc)
 	require.ErrorContains(t, err, "the registry served over")
 	assert.LessOrEqual(t, int64(len(got)), size+1)
+}
+
+// TestContextLayerRetriesATransientRegistryError has the registry answer
+// an entrypoint layer's blob with a 503 once: the read is retried, as
+// go-containerregistry retries it, and gets the blob.
+func TestContextLayerRetriesATransientRegistryError(t *testing.T) {
+	data := []byte("entrypoint layer bytes")
+	d, size, err := v1.SHA256(bytes.NewReader(data))
+	require.NoError(t, err)
+	var failed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/blobs/") {
+			return
+		}
+		if !failed.Swap(true) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+	repo, err := name.NewRepository(strings.TrimPrefix(srv.URL, "http://") + "/entrypoint")
+	require.NoError(t, err)
+	l := &contextLayer{
+		repo: repo,
+		desc: v1.Descriptor{MediaType: types.OCILayer, Digest: d, Size: size},
+		ctx:  t.Context(),
+		kc:   authn.NewMultiKeychain(),
+	}
+	rc, err := l.openBlob()
+	require.NoError(t, err)
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
+	assert.True(t, failed.Load(), "the registry never answered with its 503")
 }
 
 // TestCheckForeignURL covers the foreign layer URLs a stored entrypoint
