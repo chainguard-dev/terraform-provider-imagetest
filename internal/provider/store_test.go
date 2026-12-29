@@ -745,8 +745,11 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...))
 
-			// The pushed manifest keeps the layer's descriptor, urls and data
-			// included, and a reader gets the layer from it.
+			// The pushed manifest keeps the layer's descriptor, its data
+			// included, and a reader gets the layer from it. Only a
+			// non-distributable layer, which isn't uploaded, keeps its urls:
+			// a distributable one's bytes were copied, and its urls, signed
+			// for the entrypoint's storage, must not reach the destination.
 			pushed, err := remote.Image(ref, remote.WithContext(t.Context()))
 			require.NoError(t, err)
 			pm, err := pushed.Manifest()
@@ -757,7 +760,14 @@ func TestEntrypointLayersDescriptorData(t *testing.T) {
 			assert.Equal(t, want.Size, gotDesc.Size)
 			assert.Equal(t, want.Digest, gotDesc.Digest)
 			assert.Equal(t, want.Data, gotDesc.Data)
-			assert.Equal(t, want.URLs, gotDesc.URLs)
+			if tc.nondistributable {
+				assert.Equal(t, want.URLs, gotDesc.URLs)
+			} else {
+				assert.Empty(t, gotDesc.URLs)
+				rawPushed, err := pushed.RawManifest()
+				require.NoError(t, err)
+				assert.NotContains(t, string(rawPushed), "sig=synthetic", "the destination manifest carries the source's signed URL")
+			}
 			pls, err := pushed.Layers()
 			require.NoError(t, err)
 			prc, err := pls[0].Compressed()
@@ -853,6 +863,68 @@ func TestContextLayerRetriesATransientRegistryError(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
 	assert.True(t, failed.Load(), "the registry never answered with its 503")
+}
+
+// redirectingTransport answers a request to from with a redirect to to,
+// and one to to's host with status and reason, and records every request.
+type redirectingTransport struct {
+	from, to       string
+	status         int
+	reason         string
+	mu             sync.Mutex
+	requestedHosts []string
+}
+
+func (rt *redirectingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.requestedHosts = append(rt.requestedHosts, r.URL.Host)
+	rt.mu.Unlock()
+	resp := &http.Response{Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), ContentLength: 0}
+	if r.URL.Host == rt.from {
+		resp.StatusCode, resp.Status = http.StatusFound, "302 Found"
+		resp.Header.Set("Location", rt.to)
+		return resp, nil
+	}
+	resp.StatusCode, resp.Status = rt.status, fmt.Sprintf("%d %s", rt.status, rt.reason)
+	return resp, nil
+}
+
+// TestContextLayerRegistryBlobRedirects has the entrypoint's registry
+// redirect a blob read: to a private address on another host the read
+// stops before any request reaches it, as go-containerregistry's fetcher
+// stops it; to storage that answers with an error, the error leaves out
+// the storage's reason phrase, which may carry the signed URL's secret.
+func TestContextLayerRegistryBlobRedirects(t *testing.T) {
+	const secret = "synthetic-signature"
+	data := []byte("entrypoint layer bytes")
+	d, size, err := v1.SHA256(bytes.NewReader(data))
+	require.NoError(t, err)
+	repo, err := name.NewRepository("registry.example/entrypoint")
+	require.NoError(t, err)
+	l := &contextLayer{repo: repo, desc: v1.Descriptor{MediaType: types.OCILayer, Digest: d, Size: size}, ctx: t.Context()}
+	for _, tc := range []struct {
+		name, to, reason string
+		reached          bool
+		wantErr          string
+	}{
+		{name: "private IP on another host", to: "https://10.1.2.3/blob", wantErr: "private, loopback, link-local or unspecified"},
+		{name: "link-local IP on another host", to: "https://169.254.169.254/latest", wantErr: "private, loopback, link-local or unspecified"},
+		{name: "legacy IPv4 form on another host", to: "https://0x7f.1/blob", wantErr: "not a valid name or IP address"},
+		{name: "storage error with a reason phrase", to: "https://storage.example/blob?sig=" + secret, reason: "denied sig=" + secret, reached: true, wantErr: "403 Forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &redirectingTransport{from: "registry.example", to: tc.to, status: http.StatusForbidden, reason: tc.reason}
+			rc, err := l.openRegistryBlob(rt)
+			if rc != nil {
+				_ = rc.Close()
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.NotContains(t, err.Error(), secret)
+			u, perr := url.Parse(tc.to)
+			require.NoError(t, perr)
+			assert.Equal(t, tc.reached, slices.Contains(rt.requestedHosts, u.Host), "requests: %v", rt.requestedHosts)
+		})
+	}
 }
 
 // TestCheckForeignURL covers the foreign layer URLs a stored entrypoint
@@ -1201,8 +1273,11 @@ func TestRegistryOptionsPushUploadRedirect(t *testing.T) {
 // options after another registry's /v2/ discovery named, as its Bearer
 // realm, a URL an ordinary read later fetches: a second registry's manifest,
 // and a foreign layer whose descriptor URL carries service in its query.
-// Only a token GET at a discovered realm with its service and a scope gets
-// the token response handling, so both reads keep their bodies.
+// The guard classifies a request by its query, not by any discovery it saw:
+// a GET with scope or service gets the token response handling. The test
+// checks that the ordinary reads still get their actual bytes through it:
+// the manifest, and the foreign layer, whose JSON-free body passes through
+// untouched though its URL carries service.
 func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	quiet := registry.Logger(log.New(io.Discard, "", 0))
 	// The other registry never serves the foreign layer below: it is read
@@ -1286,7 +1361,9 @@ func TestRegistryOptionsTokenRealmCollisions(t *testing.T) {
 	}
 
 	// The image with the foreign layer, its blob on no registry: the pull reads
-	// it from its descriptor's URL, which matches the last discovered realm.
+	// it from its descriptor's URL, whose query carries service, so the guard
+	// classifies the GET as a token exchange; the layer's actual bytes must
+	// still pass through it.
 	fimg, err := mutate.Append(img, mutate.Addendum{Layer: foreign, URLs: []string{foreignURL}, MediaType: types.DockerForeignLayer})
 	require.NoError(t, err)
 	fref, err := name.ParseReference(host + "/f:latest")

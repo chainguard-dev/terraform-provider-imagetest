@@ -447,13 +447,13 @@ func (l *contextLayer) openRegistryBlob(rt http.RoundTripper) (io.ReadCloser, er
 	if err != nil {
 		return nil, fmt.Errorf("entrypoint layer %s from %s: %w", d.Digest, l.repo.RegistryStr(), err)
 	}
-	resp, err := (&http.Client{Transport: rt}).Do(req)
+	resp, err := (&http.Client{Transport: rt, CheckRedirect: checkBlobRedirect}).Do(req)
 	if err != nil {
 		return nil, registrytransport.RedactURLQueries(fmt.Errorf("entrypoint layer %s from %s: %w", d.Digest, l.repo.RegistryStr(), err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, l.repo.RegistryStr(), resp.Status)
+		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, l.repo.RegistryStr(), statusText(resp.StatusCode))
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != d.Size {
 		_ = resp.Body.Close()
@@ -487,6 +487,29 @@ func (l *contextLayer) registryAuthTransport() (http.RoundTripper, error) {
 		return nil, registrytransport.RedactURLQueries(fmt.Errorf("entrypoint layer %s: authenticating to %s: %w", l.desc.Digest, l.repo.RegistryStr(), err))
 	}
 	return rt, nil
+}
+
+// checkBlobRedirect is go-containerregistry's redirect check for a blob
+// read (remote.checkRedirectSSRF): a redirect to the host the read started
+// on is followed; one to another host is refused when that host is a
+// private, loopback, link-local or unspecified address, or a name that
+// some resolvers read as one (see checkHost). As net/http does by default,
+// it stops after 10 redirects.
+func checkBlobRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 || req.URL.Hostname() == via[0].URL.Hostname() {
+		return nil
+	}
+	return checkHost(req.URL)
+}
+
+// statusText is an HTTP status as its code and standard text, for an
+// error: the server's own reason phrase is left out, since a signed
+// storage URL's server may put anything in it.
+func statusText(code int) string {
+	return fmt.Sprintf("%d %s", code, http.StatusText(code))
 }
 
 // checkInline reports whether d's inline data (its data member) matches its
@@ -537,7 +560,7 @@ func openForeignLayer(ctx context.Context, rt http.RoundTripper, rawURL string, 
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, urlWithoutQuery(u), resp.Status)
+		return nil, fmt.Errorf("entrypoint layer %s from %s: unexpected status %s", d.Digest, urlWithoutQuery(u), statusText(resp.StatusCode))
 	}
 	return newVerifiedBlob(resp.Body, resp.Body, d, "its foreign URL")
 }
@@ -581,6 +604,15 @@ func checkForeignURL(u *url.URL, insecure bool) error {
 	default:
 		return fmt.Errorf("foreign layer URL %s: scheme %q is not allowed; use https", urlWithoutQuery(u), u.Scheme)
 	}
+	return checkHost(u)
+}
+
+// checkHost refuses a URL whose host is a private, loopback, link-local or
+// unspecified IP address, or a host whose last label starts with a digit
+// but that doesn't parse as an IP address (0x7f.1, 2130706433 say): no
+// top-level domain starts with one, and some resolvers read such a name as
+// an IPv4 address in a legacy form.
+func checkHost(u *url.URL) error {
 	host, _, _ := strings.Cut(u.Hostname(), "%")
 	// net/http dials a non-ASCII host by its IDNA lookup form, in which
 	// fullwidth digits ("１２７.０.０.１") are an IP address; it is checked
@@ -588,21 +620,21 @@ func checkForeignURL(u *url.URL, insecure bool) error {
 	if !isASCII(host) {
 		h, err := idna.Lookup.ToASCII(host)
 		if err != nil {
-			return fmt.Errorf("foreign layer URL %s: its host is not a valid name: %w", urlWithoutQuery(u), err)
+			return fmt.Errorf("URL %s: its host is not a valid name: %w", urlWithoutQuery(u), err)
 		}
 		host = h
 	}
 	if a, err := netip.ParseAddr(host); err == nil {
 		a = a.Unmap()
 		if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsUnspecified() {
-			return fmt.Errorf("foreign layer URL %s: its host is a private, loopback, link-local or unspecified address", urlWithoutQuery(u))
+			return fmt.Errorf("URL %s: its host is a private, loopback, link-local or unspecified address", urlWithoutQuery(u))
 		}
 		return nil
 	}
 	last := strings.TrimSuffix(host, ".")
 	last = last[strings.LastIndex(last, ".")+1:]
 	if last == "" || (last[0] >= '0' && last[0] <= '9') {
-		return fmt.Errorf("foreign layer URL %s: its host is not a valid name or IP address", urlWithoutQuery(u))
+		return fmt.Errorf("URL %s: its host is not a valid name or IP address", urlWithoutQuery(u))
 	}
 	return nil
 }
@@ -657,11 +689,18 @@ func (b descBlob) Size() (int64, error)                { return b.l.desc.Size, n
 func (b descBlob) MediaType() (types.MediaType, error) { return b.l.desc.MediaType, nil }
 
 // Descriptor is the layer's descriptor in the manifest Configure verified,
-// urls and data included, which partial.Descriptor gives a writer (through
-// remote.MountableLayer), so a pushed manifest still names where a
-// non-distributable layer's bytes are.
+// which partial.Descriptor gives a writer (through remote.MountableLayer).
+// A non-distributable layer keeps its urls, since a writer doesn't upload
+// it and a reader of the pushed manifest gets its bytes from them. A
+// distributable layer's bytes are pushed, so its urls are dropped: they
+// are where the entrypoint's registry keeps it, and may be signed with
+// that registry's storage credentials. Inline data is kept either way.
 func (l *contextLayer) Descriptor() (*v1.Descriptor, error) {
 	d := l.desc
+	d.URLs = slices.Clone(d.URLs)
+	if d.MediaType.IsDistributable() {
+		d.URLs = nil
+	}
 	return &d, nil
 }
 
