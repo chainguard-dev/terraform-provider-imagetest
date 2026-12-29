@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/registrytransport"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
@@ -34,11 +35,16 @@ const mutateAttempts = 3
 // writer or upload is dropped. So Mutate tries again, up to mutateAttempts
 // times in all, while its own context is live and the failure is a context
 // error. Every step is idempotent: reads, and pushes by digest.
+//
+// Its error names each URL without its query
+// (registrytransport.RedactURLQueries): net/http's *url.Error quotes a
+// redirect's destination whole, a signed URL's signature included, when
+// the transport refuses to follow it.
 func Mutate(ctx context.Context, base name.Reference, target name.Repository, opts MutateOpts) (name.Reference, error) {
 	for attempt := 1; ; attempt++ {
 		ref, err := mutateOnce(ctx, base, target, opts)
 		if err == nil || attempt == mutateAttempts || ctx.Err() != nil || !isContextError(err) {
-			return ref, err
+			return ref, registrytransport.RedactURLQueries(err)
 		}
 	}
 }

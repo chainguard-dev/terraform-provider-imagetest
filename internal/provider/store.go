@@ -80,7 +80,9 @@ func newProviderStore(ctx context.Context, repo name.Repository, kc authn.Keycha
 	// A copy with ctx: the store keeps ropts without it.
 	el, err := getEntrypointLayers(append(slices.Clip(ropts), remote.WithContext(ctx))...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get entrypoint layers: %w", err)
+		// net/http's *url.Error quotes a refused redirect's destination
+		// whole, a signed URL's signature included.
+		return nil, registrytransport.RedactURLQueries(fmt.Errorf("failed to get entrypoint layers: %w", err))
 	}
 
 	// ropts is clipped, so a resource appending its own option gets a copy
@@ -260,6 +262,15 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 			return nil, fmt.Errorf("failed to filter entrypoint layers for %s: %w", m.Platform, err)
 		}
 
+		// Read each layer's diff ID now: it comes from the image's config,
+		// which the image keeps, so appending the layers later reads
+		// nothing under Configure's context (see entrypointLayersUnder).
+		for _, l := range fl {
+			if _, err := l.DiffID(); err != nil {
+				return nil, fmt.Errorf("failed to get entrypoint layer diff ID for %s: %w", m.Platform, err)
+			}
+		}
+
 		players[m.Platform.Architecture] = fl
 	}
 
@@ -268,6 +279,62 @@ func getEntrypointLayers(opts ...remote.Option) (map[string][]v1.Layer, error) {
 	}
 
 	return players, nil
+}
+
+// entrypointLayersUnder returns the stored entrypoint layers with their blob
+// reads under ctx. A remote layer reads its blob with the context it was
+// made with, Configure's, which has ended by the time a test pushes an image
+// with the layers to a registry that has no copy of them. Each layer keeps
+// its digest, diff ID, size and media type, read during Configure, and stays
+// a remote.MountableLayer, so a push to the entrypoint's registry still
+// mounts it instead of uploading it.
+func entrypointLayersUnder(ctx context.Context, layers []v1.Layer, ropts []remote.Option) []v1.Layer {
+	opts := append(slices.Clip(ropts), remote.WithContext(ctx))
+	out := make([]v1.Layer, 0, len(layers))
+	for _, l := range layers {
+		ml, ok := l.(*remote.MountableLayer)
+		if !ok {
+			out = append(out, l)
+			continue
+		}
+		out = append(out, &remote.MountableLayer{
+			Layer:     &contextLayer{Layer: ml.Layer, repo: ml.Reference.Context(), opts: opts},
+			Reference: ml.Reference,
+		})
+	}
+	return out
+}
+
+// contextLayer is a stored entrypoint layer that opens its blob with opts,
+// which carry the reading resource's context.
+type contextLayer struct {
+	v1.Layer
+	repo name.Repository
+	opts []remote.Option
+}
+
+func (l *contextLayer) open() (v1.Layer, error) {
+	d, err := l.Digest()
+	if err != nil {
+		return nil, err
+	}
+	return remote.Layer(l.repo.Digest(d.String()), l.opts...)
+}
+
+func (l *contextLayer) Compressed() (io.ReadCloser, error) {
+	rl, err := l.open()
+	if err != nil {
+		return nil, err
+	}
+	return rl.Compressed()
+}
+
+func (l *contextLayer) Uncompressed() (io.ReadCloser, error) {
+	rl, err := l.open()
+	if err != nil {
+		return nil, err
+	}
+	return rl.Uncompressed()
 }
 
 // entrypointLayerRoots are the only paths the entrypoint is allowed to

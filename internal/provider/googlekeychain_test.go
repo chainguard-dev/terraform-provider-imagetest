@@ -205,7 +205,8 @@ func (s *failingTokenSource) Token() (*oauth2.Token, error) {
 func TestCoalescedAuthCancelledCallers(t *testing.T) {
 	src := &failingTokenSource{release: make(chan struct{})}
 	expired := &oauth2.Token{AccessToken: "expired", Expiry: time.Now().Add(-time.Hour)}
-	auth := detachedAuth{&coalescedAuth{inner: google.NewTokenSourceAuthenticator(oauth2.ReuseTokenSource(expired, src))}}
+	coalesced := &coalescedAuth{inner: google.NewTokenSourceAuthenticator(oauth2.ReuseTokenSource(expired, src))}
+	auth := detachedAuth{coalesced}
 
 	var wg sync.WaitGroup
 	for range 5 {
@@ -219,7 +220,18 @@ func TestCoalescedAuthCancelledCallers(t *testing.T) {
 	}
 	wg.Wait()
 	close(src.release)
-	// Give any token call a cancelled caller left queued time to run.
+	// Wait for the shared call to finish, so the fresh caller below can't
+	// join it; then give any token call a cancelled caller left queued
+	// time to run.
+	for {
+		coalesced.mu.Lock()
+		running := coalesced.call != nil
+		coalesced.mu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	time.Sleep(200 * time.Millisecond)
 	if n := src.calls.Load(); n != 1 {
 		t.Fatalf("the token source ran %d times for cancelled callers, want 1 shared call", n)

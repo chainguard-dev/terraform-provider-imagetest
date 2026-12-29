@@ -17,9 +17,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -283,10 +281,15 @@ func GuardTransport(inner http.RoundTripper) http.RoundTripper {
 // until maxCrossHostTokens newer ones push them out, so a load may make any
 // number of such exchanges, and only one whose retry trails by more than
 // that many others is refused.
+//
+// It also records the realm of every Bearer challenge the guard sees
+// (realms), so a token GET is told from another GET with scope or service
+// in its query (see isTokenRequest).
 type crossHostTokens struct {
 	mu         sync.Mutex
 	challenges []crossHostGrant
 	grants     []crossHostGrant
+	realms     [][sha256.Size]byte
 }
 
 // crossHostGrant is a challenge's exchange URL (challenges) or the token
@@ -373,6 +376,71 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 		c.challenges = appendBounded(c.challenges, newCrossHostGrant(key, req.URL, sentAuthority(req)))
 		c.mu.Unlock()
 	}
+}
+
+// realmChallenged records the realm of each Bearer challenge resp carries
+// (see isTokenRequest), whatever request it answers: the registry's /v2/
+// discovery, a read whose token lacks a scope, or a redirected read.
+func (c *crossHostTokens) realmChallenged(resp *http.Response) {
+	if c == nil || resp.StatusCode != http.StatusUnauthorized {
+		return
+	}
+	for _, h := range resp.Header.Values("WWW-Authenticate") {
+		scheme, params := parseChallenge(h)
+		realm, ok := params["realm"]
+		if scheme != "bearer" || !ok {
+			continue
+		}
+		u, ok := exchangeRequestURL(realm)
+		if !ok {
+			continue
+		}
+		key := realmKey(u)
+		c.mu.Lock()
+		if i := slices.Index(c.realms, key); i >= 0 {
+			c.realms = slices.Delete(c.realms, i, i+1)
+		}
+		if len(c.realms) >= maxCrossHostTokens {
+			c.realms = c.realms[1:]
+		}
+		c.realms = append(c.realms, key)
+		c.mu.Unlock()
+	}
+}
+
+// challengedRealm reports whether u, a GET's URL, is a token exchange at a
+// realm a Bearer challenge named: the realm with go-containerregistry's
+// scope and service set in its query (refreshBasic).
+func (c *crossHostTokens) challengedRealm(u *url.URL) bool {
+	key := realmKey(u)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Contains(c.realms, key)
+}
+
+// realmKey fingerprints u, a realm or a token GET's URL, without the scope
+// and service go-containerregistry sets in a token GET's query, so a realm
+// and every exchange at it share one key. A realm can run to megabytes, and
+// only the fingerprint is kept.
+func realmKey(u *url.URL) [sha256.Size]byte {
+	v := u.Query()
+	v.Del("scope")
+	v.Del("service")
+	k := *u
+	k.RawQuery = v.Encode()
+	k.Fragment, k.RawFragment = "", ""
+	return sha256.Sum256([]byte(k.String()))
+}
+
+// exchangeRequestURL returns the URL of a token GET at realm, as
+// http.NewRequest parses it (see exchangeURL).
+func exchangeRequestURL(realm string) (*url.URL, bool) {
+	s, ok := exchangeURL(realm, "", "")
+	if !ok {
+		return nil, false
+	}
+	u, err := url.Parse(s)
+	return u, err == nil
 }
 
 // issued grants tok, returned to the token exchange req, to every
@@ -575,6 +643,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 	g.crossHost.challenged(req, resp)
+	g.crossHost.realmChallenged(resp)
 	// net/http follows a redirect by parsing its Location against the
 	// request's URL, and quotes the raw Location in the error when that
 	// fails. A malformed Location can carry a presigned query too, in a
@@ -640,11 +709,18 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// a 3xx it doesn't follow (no Location) to the registry client, which
 	// quotes its body, and a followed one's body is discarded anyway.
 	// replaceBody keeps the status and headers, Location included.
-	if isTokenRequest(req) {
+	if g.isTokenRequest(req) {
 		return tokenResponse(req, resp, g.crossHost)
 	}
-	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
+	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || g.realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
+	} else if req.Method != http.MethodGet && req.Method != http.MethodHead && req.URL.RawQuery != "" && resp.StatusCode >= http.StatusBadRequest {
+		// A push's upload goes to the Location the registry's upload
+		// initiation answered with (go-containerregistry's PATCH and
+		// commit PUT, each a fresh request), which can be a signed object
+		// store URL whose error body repeats it. Its error keeps only the
+		// registry error codes, DENIED say (see withheldErrorCodes).
+		return writeErrorResponse(req, resp)
 	}
 	if resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
 		return limitManifest(req, resp)
@@ -770,9 +846,13 @@ func isPingRequest(req *http.Request) bool {
 // isTokenRequest reports whether req, or the request a redirect chain
 // began with, is one of go-containerregistry's token exchanges: its OAuth
 // POST (refreshOauth), a form carrying the refresh token, or its GET
-// (refreshBasic), which always sets scope and service. Its registry reads
-// are GETs and HEADs without a query.
-func isTokenRequest(req *http.Request) bool {
+// (refreshBasic), sent to the realm a Bearer challenge named
+// (crossHostTokens.realmChallenged). A GET with scope or service in its
+// query is not enough: a foreign layer's descriptor URL, which
+// go-containerregistry fetches directly, can carry either. A guard with no
+// crossHost (a test's) records no realm, and takes any GET with scope or
+// service in its query as a token GET.
+func (g registryGuard) isTokenRequest(req *http.Request) bool {
 	first := req
 	for first.Response != nil && first.Response.Request != nil {
 		first = first.Response.Request
@@ -782,6 +862,9 @@ func isTokenRequest(req *http.Request) bool {
 		ct, _, _ := mime.ParseMediaType(first.Header.Get("Content-Type"))
 		return ct == "application/x-www-form-urlencoded"
 	case http.MethodGet:
+		if g.crossHost != nil {
+			return g.crossHost.challengedRealm(first.URL)
+		}
 		q := first.URL.Query()
 		return q.Has("scope") || q.Has("service")
 	}
@@ -878,22 +961,52 @@ var registryErrorCodes = map[string]bool{
 	"DIGEST_INVALID": true, "MANIFEST_BLOB_UNKNOWN": true, "MANIFEST_INVALID": true,
 	"MANIFEST_UNKNOWN": true, "NAME_INVALID": true, "NAME_UNKNOWN": true,
 	"SIZE_INVALID": true, "UNAUTHORIZED": true, "DENIED": true, "UNSUPPORTED": true,
-	"TOOMANYREQUESTS": true,
+	"TOOMANYREQUESTS": true, "MANIFEST_UNVERIFIED": true, "TAG_INVALID": true,
+	// go-containerregistry retries a write that fails with only these
+	// (transport.Error.Temporary), with BLOB_UPLOAD_INVALID and
+	// TOOMANYREQUESTS above.
+	"UNKNOWN": true, "UNAVAILABLE": true,
 }
 
 // withheldTokenError returns the body and content type that replace a
-// token exchange's error body raw. A registry error document keeps each
-// error's code, the diagnostic go-containerregistry prints first, and
-// drops its message and detail, which can repeat what the request sent;
-// anything else is withheld whole.
+// token exchange's error body raw (see withheldErrorCodes).
 func withheldTokenError(raw []byte) (string, string) {
+	return withheldErrorCodes(raw, withheldTokenBody)
+}
+
+// withheldUploadBody replaces the error body of a write to a URL with a
+// query that has no registry error codes.
+const withheldUploadBody = "(response body withheld: the upload URL has a query, a signed one say, which the body may repeat)"
+
+// writeErrorResponse returns resp, an error answering req, a write to a URL
+// with a query, with its body reduced to its registry error codes.
+func writeErrorResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("reading the error response from %s (status %d): %w", guardOrigin(req.URL), resp.StatusCode, redactURLQueries(err))
+	}
+	if len(raw) > maxTokenResponseBytes {
+		raw = nil
+	}
+	body, contentType := withheldErrorCodes(raw, withheldUploadBody)
+	replaceBody(resp, body, contentType)
+	return resp, nil
+}
+
+// withheldErrorCodes returns the body and content type that replace an
+// error body raw whose text can repeat a credential. A registry error
+// document keeps each error's code, the diagnostic go-containerregistry
+// prints first, and drops its message and detail, which can repeat what
+// the request sent; anything else is replaced by withheld.
+func withheldErrorCodes(raw []byte, withheld string) (string, string) {
 	var doc struct {
 		Errors []struct {
 			Code string `json:"code"`
 		} `json:"errors"`
 	}
 	if json.Unmarshal(raw, &doc) != nil || len(doc.Errors) == 0 {
-		return withheldTokenBody, "text/plain; charset=utf-8"
+		return withheld, "text/plain; charset=utf-8"
 	}
 	type safeError struct {
 		Code    string `json:"code"`
@@ -904,13 +1017,13 @@ func withheldTokenError(raw []byte) (string, string) {
 	}{}
 	for _, e := range doc.Errors {
 		if !registryErrorCodes[e.Code] {
-			return withheldTokenBody, "text/plain; charset=utf-8"
+			return withheld, "text/plain; charset=utf-8"
 		}
 		out.Errors = append(out.Errors, safeError{Code: e.Code, Message: "(message withheld)"})
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
-		return withheldTokenBody, "text/plain; charset=utf-8"
+		return withheld, "text/plain; charset=utf-8"
 	}
 	return string(b), "application/json"
 }
@@ -926,11 +1039,12 @@ const withheldBody = "(response body withheld: the request's URL has a query the
 // realm URL as the challenge gave it, so the query of a token request
 // other than a GET is the realm's. The client's other writes carry only
 // queries it set (a blob mount's mount and from, an upload commit's
-// digest) or the registry's own upload Location (_state, say), whose
-// error bodies, a DENIED code say, are the registry's diagnostics.
-func realmQuery(req *http.Request) bool {
+// digest) or the registry's own upload Location (_state, say, or a signed
+// object store URL); RoundTrip keeps only the registry error codes of
+// their error bodies (writeErrorResponse).
+func (g registryGuard) realmQuery(req *http.Request) bool {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return req.URL.RawQuery != "" && isTokenRequest(req)
+		return req.URL.RawQuery != "" && g.isTokenRequest(req)
 	}
 	for k := range req.URL.Query() {
 		if k != "scope" && k != "service" {
@@ -1035,87 +1149,8 @@ func isFollowedRedirect(code int) bool {
 	return false
 }
 
-// urlQuery matches the query of a URL in an error message, up to the
-// quote, space or end that closes the URL: an http or https URL, its
-// scheme in any case, with a host, without one ("https:/token?sig=...") or
-// opaque ("https:token?sig=...", which net/url parses with no host and
-// go-containerregistry accepts as a realm), a network-path reference
-// ("//host/path?query") or a path-absolute one ("/token?query").
-var urlQuery = regexp.MustCompile(`(?i)((?:https?:|/)[^\s"?]*)\?[^\s"]*`)
-
-// quotedURLQuery matches the query of a URL in a Go-quoted string (%q,
-// strconv.Quote), up to the closing quote, so a space or other character
-// in the query doesn't end it early: net/http quotes a redirect's raw
-// Location, and go-containerregistry quotes the URL it resolved from it,
-// which differs from that Location.
-var quotedURLQuery = regexp.MustCompile(`(?i)"((?:https?:|/)(?:[^"\\?]|\\.)*)\?(?:[^"\\]|\\.)*"`)
-
-// redactURLQueries returns err with the query of each URL in its message
-// replaced by "?REDACTED", and nil for nil. A registry can redirect a blob
-// read to a presigned URL (an S3-compatible store's, say) whose query
-// carries a signature, and net/http's *url.Error quotes the whole URL; so
-// does go-containerregistry for a manifest read, which it redacts only in
-// part. Every fmt.Errorf wrap fixes its message when it is made, so the
-// message is redacted here, once, at the end of the chain. The result
-// unwraps to err, so errors.Is and errors.As see the chain as before.
-func redactURLQueries(err error) error {
-	if err == nil {
-		return nil
-	}
-	msg := err.Error()
-	// net/http's *url.Error quotes its URL whole, and an opaque or hostless
-	// URL can hold a space before its query ("https:token path?sig=...", a
-	// Bearer realm's as the challenge parser keeps it), where urlQuery
-	// stops. So each URL a *url.Error in the chain names has its query cut
-	// from the message as that error formatted it, before the expression
-	// catches the forms it knows in the rest.
-	for _, ue := range urlErrors(err) {
-		if i := strings.IndexByte(ue.URL, '?'); i >= 0 {
-			msg = strings.ReplaceAll(msg, strconv.Quote(ue.URL), strconv.Quote(ue.URL[:i]+"?REDACTED"))
-		}
-	}
-	msg = quotedURLQuery.ReplaceAllString(msg, `"${1}?REDACTED"`)
-	red := urlQuery.ReplaceAllString(msg, "${1}?REDACTED")
-	if red == err.Error() {
-		return err
-	}
-	return &redactedError{msg: red, err: err}
-}
-
-// urlErrors returns each *url.Error in err's chain, through both Unwrap
-// forms.
-func urlErrors(err error) []*url.Error {
-	var out []*url.Error
-	var walk func(error)
-	walk = func(e error) {
-		for e != nil {
-			if ue, ok := e.(*url.Error); ok {
-				out = append(out, ue)
-			}
-			switch u := e.(type) {
-			case interface{ Unwrap() []error }:
-				for _, c := range u.Unwrap() {
-					walk(c)
-				}
-				return
-			case interface{ Unwrap() error }:
-				e = u.Unwrap()
-			default:
-				return
-			}
-		}
-	}
-	walk(err)
-	return out
-}
-
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
+// redactURLQueries is registrytransport.RedactURLQueries.
+func redactURLQueries(err error) error { return registrytransport.RedactURLQueries(err) }
 
 // redirectTarget names a redirect's destination for an error: its scheme,
 // and plain HTTP's origin, but never its path or query.

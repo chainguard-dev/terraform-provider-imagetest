@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,8 +154,9 @@ func TestMutateSharedPullerCancel(t *testing.T) {
 	wg.Go(func() {
 		_, okErr = Mutate(context.Background(), base, target, MutateOpts{RemoteOptions: shared})
 	})
-	// Let the live bundle reach the reader setup the cancelled one runs.
-	time.Sleep(200 * time.Millisecond)
+	// Cancel only once the live bundle waits on the reader setup the
+	// cancelled one runs, so it gets that cancellation.
+	waitForReaderInit(t, 2)
 	cancel()
 	wg.Wait()
 
@@ -191,5 +193,31 @@ func TestIsContextError(t *testing.T) {
 		if got := isContextError(tc.err); got != tc.want {
 			t.Errorf("isContextError(%s) = %t, want %t", tc.name, got, tc.want)
 		}
+	}
+}
+
+// waitForReaderInit waits until n goroutines are in go-containerregistry's
+// shared reader setup (remote.(*reader).init): the one running it and those
+// waiting on it. go-containerregistry gives no other sign that a caller
+// has joined a setup another runs.
+func waitForReaderInit(t *testing.T, n int) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		k := runtime.Stack(buf, true)
+		got := 0
+		for _, g := range strings.Split(string(buf[:k]), "\n\n") {
+			if strings.Contains(g, "remote.(*reader).init(") {
+				got++
+			}
+		}
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines in the shared reader setup after 10s, want %d", got, n)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

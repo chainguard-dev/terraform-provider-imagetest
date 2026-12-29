@@ -6,18 +6,24 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/chainguard-dev/terraform-provider-imagetest/internal/bundler"
 	"github.com/chainguard-dev/terraform-provider-imagetest/internal/dockerauth/dockerauthtest"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/stretchr/testify/assert"
@@ -410,5 +416,115 @@ func TestRegistryOptionsWithholdSignedErrorBody(t *testing.T) {
 	require.NoError(t, err)
 	_, err = remote.Get(ref, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...)
 	require.Error(t, err)
+	assert.NotContains(t, err.Error(), sig)
+}
+
+// TestEntrypointLayersOutliveConfigure makes a provider store under a
+// context it then cancels, as Terraform does when Configure returns, and
+// pushes an image with the stored entrypoint layers to another registry,
+// which has no copy to mount, so the push uploads them. The stored layers
+// themselves read under the ended context; entrypointLayersUnder's read
+// under the push's.
+func TestEntrypointLayersOutliveConfigure(t *testing.T) {
+	quiet := registry.Logger(log.New(io.Discard, "", 0))
+	src := httptest.NewServer(registry.New(quiet))
+	defer src.Close()
+	dst := httptest.NewServer(registry.New(quiet))
+	defer dst.Close()
+
+	img, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{OS: "linux", Architecture: "amd64", RootFS: v1.RootFS{Type: "layers"}})
+	require.NoError(t, err)
+	img, err = mutate.AppendLayers(img, tarLayer(t, "ko-app/", "ko-app/entrypoint"))
+	require.NoError(t, err)
+	idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{
+		Add:        img,
+		Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}},
+	})
+	eref, err := name.ParseReference(strings.TrimPrefix(src.URL, "http://") + "/entrypoint:latest")
+	require.NoError(t, err)
+	require.NoError(t, remote.WriteIndex(eref, idx))
+	t.Setenv("IMAGETEST_ENTRYPOINT_REF", eref.String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	store, err := newProviderStore(ctx, name.Repository{}, providerKeychain(authn.NewMultiKeychain()))
+	require.NoError(t, err)
+	cancel()
+	stored := store.entrypointLayers["amd64"]
+	require.Len(t, stored, 1)
+
+	push := func(layers []v1.Layer, tag string) error {
+		out, err := mutate.AppendLayers(empty.Image, layers...)
+		require.NoError(t, err)
+		ref, err := name.ParseReference(strings.TrimPrefix(dst.URL, "http://") + "/tests:" + tag)
+		require.NoError(t, err)
+		return remote.Write(ref, out, append(slices.Clip(store.ropts), remote.WithContext(t.Context()))...)
+	}
+	require.ErrorIs(t, push(stored, "stored"), context.Canceled, "the stored layers should read under Configure's ended context")
+	require.NoError(t, push(entrypointLayersUnder(t.Context(), stored, store.ropts), "under"))
+}
+
+// TestMutateRefusedTokenRedirectRedacted bundles through the shared
+// registry options from a registry whose OAuth token service redirects the
+// refresh-token POST to another HTTPS origin with a signed query. The
+// transport refuses that redirect before dialing it (other.example doesn't
+// resolve, so a dial would fail differently), and net/http's error quotes
+// the destination whole; the error bundler.Mutate returns must not carry
+// its signature.
+func TestMutateRefusedTokenRedirectRedacted(t *testing.T) {
+	const sig = "synthetic-signature-g7h8i9"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			http.Redirect(w, r, "https://other.example/token?sig="+sig, http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+srv.URL+`/token",service="test"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	kc := registryKeychain{registry: host, auth: authn.FromConfig(authn.AuthConfig{IdentityToken: "synthetic-refresh-token"})}
+	base, err := name.ParseReference(host + "/base:latest")
+	require.NoError(t, err)
+	target, err := name.NewRepository(host + "/tests")
+	require.NoError(t, err)
+	_, err = bundler.Mutate(t.Context(), base, target, bundler.MutateOpts{RemoteOptions: newRegistryOptions(kc)})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "resend the request's body", "the transport should refuse the token redirect")
+	assert.Contains(t, err.Error(), "other.example/token?REDACTED")
+	assert.NotContains(t, err.Error(), sig)
+}
+
+// TestRegistryOptionsWithholdSignedUploadError pushes, through the shared
+// registry options, to a registry whose upload initiation answers with a
+// signed upload Location, where the upload is refused with an error body
+// that repeats the signed query. The provider's error keeps the registry's
+// error code and drops the signature.
+func TestRegistryOptionsWithholdSignedUploadError(t *testing.T) {
+	const sig = "synthetic-signature-j1k2l3"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v2/":
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
+			w.Header().Set("Location", "/upload/u?X-Amz-Signature="+sig)
+			w.WriteHeader(http.StatusAccepted)
+		case strings.HasPrefix(r.URL.Path, "/upload/"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"errors":[{"code":"DENIED","message":"denied: `+r.URL.RawQuery+`"}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ref, err := name.ParseReference(strings.TrimPrefix(srv.URL, "http://") + "/tests:latest")
+	require.NoError(t, err)
+	img, err := mutate.AppendLayers(empty.Image, tarLayer(t, "a"))
+	require.NoError(t, err)
+	err = remote.Write(ref, img, append(newRegistryOptions(authn.NewMultiKeychain()), remote.WithContext(t.Context()))...)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "DENIED")
 	assert.NotContains(t, err.Error(), sig)
 }

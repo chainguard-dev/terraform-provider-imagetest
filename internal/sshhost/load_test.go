@@ -4289,8 +4289,50 @@ func TestRealmQuery(t *testing.T) {
 		if tc.contentType != "" {
 			req.Header.Set("Content-Type", tc.contentType)
 		}
-		if got := realmQuery(req); got != tc.want {
+		if got := (registryGuard{}).realmQuery(req); got != tc.want {
 			t.Errorf("realmQuery(%s) = %t, want %t", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestGuardTokenRequestByRealm checks that the guard takes a GET as a token
+// exchange only at a realm a Bearer challenge named: a foreign layer's
+// descriptor URL with service in its query keeps its body, and a GET at
+// the challenged realm still gets the token response handling.
+func TestGuardTokenRequestByRealm(t *testing.T) {
+	const blob = "synthetic-layer-bytes"
+	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		body := blob
+		status := http.StatusOK
+		if r.URL.Path == "/v2/" {
+			status = http.StatusUnauthorized
+			h.Set("WWW-Authenticate", `Bearer realm="https://auth.example/token",service="registry.example"`)
+			body = ""
+		}
+		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	}), crossHost: &crossHostTokens{}}
+	get := func(u string) string {
+		t.Helper()
+		resp, err := g.RoundTrip(httptest.NewRequest(http.MethodGet, u, nil))
+		if err != nil {
+			t.Fatalf("RoundTrip(%s) = %v", u, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := get("https://layers.example/base.tar.gz?service=registry"); got != blob {
+		t.Errorf("foreign layer before any challenge = %q, want its body", got)
+	}
+	get("https://registry.example/v2/")
+	if got := get("https://layers.example/base.tar.gz?service=registry&scope=x"); got != blob {
+		t.Errorf("foreign layer after a challenge = %q, want its body", got)
+	}
+	if got := get("https://auth.example/token?scope=repository%3Aa%3Apull&service=registry.example"); got != "{}" {
+		t.Errorf("token GET at the challenged realm = %q, want the body replaced (no token in it)", got)
 	}
 }
