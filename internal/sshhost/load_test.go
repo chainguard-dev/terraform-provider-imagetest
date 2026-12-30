@@ -93,6 +93,8 @@ type fakeDaemon struct {
 	loads     int
 	loadBytes int64
 	loadedTar map[string]bool // tar entry names of the last load
+	// loadedArchive is the last load's archive, byte for byte.
+	loadedArchive []byte
 
 	// pullAuth holds the X-Registry-Auth header of each pull
 	// (/images/create) the daemon received, which it answers with success.
@@ -223,7 +225,8 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 		_ = rc.Flush()
 		return
 	}
-	counted := &countingReader{r: r.Body}
+	var archive bytes.Buffer
+	counted := &countingReader{r: io.TeeReader(r.Body, &archive)}
 	tr := tar.NewReader(counted)
 	files := map[string][]byte{}
 	entries := map[string]bool{}
@@ -254,6 +257,7 @@ func (d *fakeDaemon) load(w http.ResponseWriter, r *http.Request) {
 	d.loads++
 	d.loadBytes = counted.n.Load()
 	d.loadedTar = entries
+	d.loadedArchive = archive.Bytes()
 
 	if d.failLoad != "" {
 		_, _ = fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`+"\n", d.failLoad, d.failLoad)
@@ -831,6 +835,17 @@ func TestLoadImageRegistryKeychain(t *testing.T) {
 	// is never asked to pull.
 	if len(d.credHeaders) != 0 || len(d.pullAuth) != 0 {
 		t.Errorf("daemon received credential headers %q and %d pulls, want none", d.credHeaders, len(d.pullAuth))
+	}
+	// Nor does the archive the daemon loads: not the password, nor the
+	// Basic credential it is sent as.
+	basic := base64.StdEncoding.EncodeToString([]byte("imagetest:sandbox-secret"))
+	if len(d.loadedArchive) == 0 {
+		t.Fatal("the daemon recorded no load archive")
+	}
+	for _, secret := range []string{"sandbox-secret", basic} {
+		if bytes.Contains(d.loadedArchive, []byte(secret)) {
+			t.Errorf("the load archive carries the registry credential %q", secret)
+		}
 	}
 }
 
@@ -4227,5 +4242,123 @@ func TestAnonymousExchangeChain(t *testing.T) {
 		if got := anonymousExchange(tc.req); got != tc.want {
 			t.Errorf("%s: anonymousExchange() = %t, want %t", name, got, tc.want)
 		}
+	}
+}
+
+// TestIsLoopback checks the names and addresses the guard lets a read use
+// plain HTTP for; the transport under it still dials plain HTTP only to an
+// address that resolves to loopback.
+func TestIsLoopback(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost":            true,
+		"LocalHost":            true,
+		"registry.localhost":   true,
+		"localhost.":           true,
+		"registry.localhost.":  true,
+		"localhost..":          false,
+		".":                    false,
+		"127.0.0.1":            true,
+		"127.0.0.2":            true,
+		"::1":                  true,
+		"localhost.example":    false,
+		"notlocalhost":         false,
+		"10.0.0.1":             false,
+		"registry.example.com": false,
+	} {
+		if got := isLoopback(host); got != want {
+			t.Errorf("isLoopback(%q) = %t, want %t", host, got, want)
+		}
+	}
+}
+
+// TestRealmQuery checks which requests' queries the guard treats as not
+// the registry client's, whose error bodies it then withholds: a token
+// request's realm query is, a push's own queries are not.
+func TestRealmQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, url, contentType string
+		want                           bool
+	}{
+		{"read", http.MethodGet, "https://r.example/v2/a/manifests/latest", "", false},
+		{"token GET", http.MethodGet, "https://auth.example/token?scope=repository:a:pull&service=r", "", false},
+		{"token GET with a realm query", http.MethodGet, "https://auth.example/token?sig=s&scope=repository:a:pull", "", true},
+		{"OAuth token POST with a realm query", http.MethodPost, "https://auth.example/token?sig=s", "application/x-www-form-urlencoded", true},
+		{"blob mount", http.MethodPost, "https://r.example/v2/a/blobs/uploads/?mount=sha256:00&from=b", "", false},
+		{"upload commit", http.MethodPut, "https://r.example/v2/a/blobs/uploads/u?_state=x&digest=sha256:00", "application/octet-stream", false},
+	} {
+		req, err := http.NewRequest(tc.method, tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.contentType != "" {
+			req.Header.Set("Content-Type", tc.contentType)
+		}
+		if got := (registryGuard{}).realmQuery(req); got != tc.want {
+			t.Errorf("realmQuery(%s) = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestGuardTokenRequestByQuery checks that the guard takes any GET with
+// scope or service in its query as a token exchange, whatever realm, if
+// any, a challenge named: a foreign layer's descriptor URL with them keeps
+// its body, as a 200 whose body isn't a JSON object carries no token; a
+// token GET gets the token response handling at the challenged realm and
+// at a realm no discovery named (one whose scheme the client's discovery
+// changed, or one a long-lived client still uses);
+// and a token service's error there doesn't reach the client with the
+// credential it echoes.
+func TestGuardTokenRequestByQuery(t *testing.T) {
+	const blob = "synthetic-layer-bytes"
+	const tokenless = `{"refresh_token":"synthetic-refresh-g1h2"}`
+	g := registryGuard{inner: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		body := blob
+		status := http.StatusOK
+		if r.URL.Path == "/v2/" {
+			status = http.StatusUnauthorized
+			h.Set("WWW-Authenticate", `Bearer realm="https://auth.example/token",service="registry.example"`)
+			body = ""
+		}
+		if r.URL.Path == "/token" && r.URL.Query().Get("scope") != "blob" {
+			body = tokenless
+		}
+		if r.URL.Query().Get("scope") == "fail" {
+			status = http.StatusUnauthorized
+			body = `{"errors":[{"code":"UNAUTHORIZED","message":"bad credential synthetic-secret-z9y8"}]}`
+		}
+		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	}), crossHost: &crossHostTokens{}}
+	get := func(u string) string {
+		t.Helper()
+		resp, err := g.RoundTrip(httptest.NewRequest(http.MethodGet, u, nil))
+		if err != nil {
+			t.Fatalf("RoundTrip(%s) = %v", u, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if got := get("https://layers.example/base.tar.gz?service=registry"); got != blob {
+		t.Errorf("foreign layer before any challenge = %q, want its body", got)
+	}
+	get("https://registry.example/v2/")
+	if got := get("https://layers.example/base.tar.gz?service=registry&scope=x"); got != blob {
+		t.Errorf("foreign layer after a challenge = %q, want its body", got)
+	}
+	if got := get("https://auth.example/token?scope=repository%3Aa%3Apull&service=registry.example"); got != "{}" {
+		t.Errorf("token GET at the challenged realm = %q, want the body replaced (no token in it)", got)
+	}
+	if got := get("https://auth.example/token?scope=blob&service=registry.example"); got != blob {
+		t.Errorf("a blob at the challenged realm = %q, want its body", got)
+	}
+	if got := get("https://auth.other.example/token?scope=repository%3Aa%3Apull&service=other"); got != "{}" {
+		t.Errorf("token GET at a realm no discovery named = %q, want the body replaced (no token in it)", got)
+	}
+	if got := get("https://auth.other.example/token?scope=fail&service=other"); strings.Contains(got, "synthetic-secret-z9y8") {
+		t.Errorf("a token service's error at a realm no discovery named = %q, want the credential withheld", got)
 	}
 }

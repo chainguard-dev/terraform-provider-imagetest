@@ -94,7 +94,24 @@ func StillRunning(t *testing.T, started func() (int, bool)) (pid int, running bo
 	return pid, Running(pid)
 }
 
-// Running reports whether process pid still runs.
+// Running reports whether process pid still runs. A process that has
+// exited but that its parent hasn't reaped yet (a zombie, as a killed
+// orphan stays in a container whose PID 1 doesn't reap) still answers
+// signal 0; on Linux its state in /proc says it no longer runs.
 func Running(pid int) bool {
-	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		return false
+	}
+	if b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		// The state follows the command name, which is in parentheses and
+		// may hold any byte, ')' included.
+		st := string(b)
+		if i := strings.LastIndexByte(st, ')'); i >= 0 && i+2 < len(st) {
+			switch st[i+2] {
+			case 'Z', 'X':
+				return false
+			}
+		}
+	}
+	return true
 }

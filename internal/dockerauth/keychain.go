@@ -177,7 +177,8 @@ func authConfig(ctx context.Context, cf *configfile.ConfigFile, key string) (typ
 	case err != nil && ctx.Err() != nil:
 		return types.AuthConfig{}, fmt.Errorf("docker-credential-%s for %s: %w", helper, acKey, context.Cause(ctx))
 	case err != nil:
-		return types.AuthConfig{}, err
+		// Output withholds a failed helper's output, so name the helper.
+		return types.AuthConfig{}, fmt.Errorf("docker-credential-%s for %s: %w", helper, acKey, err)
 	case creds.Username == "<token>":
 		auth.IdentityToken = creds.Secret
 	default:
@@ -188,12 +189,13 @@ func authConfig(ctx context.Context, cf *configfile.ConfigFile, key string) (typ
 
 // helperProgram runs docker-credential-<helper> as docker/cli does
 // (client.NewShellProgramFunc), but under ctx: when ctx ends, the helper
-// is killed.
+// is killed, on Linux and macOS with every process of its process group.
 func helperProgram(ctx context.Context, helper string) client.ProgramFunc {
 	return func(args ...string) client.Program {
 		cmd := exec.CommandContext(ctx, "docker-credential-"+helper, args...)
 		cmd.Stderr = os.Stderr
 		cmd.WaitDelay = helperWaitDelay
+		inProcessGroup(cmd)
 		return program{cmd}
 	}
 }

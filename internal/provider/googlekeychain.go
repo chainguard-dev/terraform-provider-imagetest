@@ -66,6 +66,9 @@ func (g *googleKeychain) ResolveContext(ctx context.Context, r authn.Resource) (
 	g.mu.Unlock()
 
 	call.auth = g.resolve(ctx)
+	if call.auth != authn.Anonymous {
+		call.auth = &coalescedAuth{inner: call.auth}
+	}
 	g.mu.Lock()
 	if call.auth != authn.Anonymous {
 		g.auth = call.auth
@@ -160,4 +163,61 @@ func (s gcloudTokenSource) Token() (*oauth2.Token, error) {
 		return nil, fmt.Errorf("parsing gcloud's token expiry: %w", err)
 	}
 	return &oauth2.Token{AccessToken: creds.Credential.AccessToken, Expiry: expiry}, nil
+}
+
+// coalescedAuth is the authenticator googleKeychain keeps for the process.
+// Its token source refreshes under the context the keychain kept, behind a
+// mutex, and one whose refresh failed leaves its token expired: if every
+// caller ran its own token call, callers whose contexts ended would queue
+// on that mutex and each refresh in turn, long after they returned, during
+// a token endpoint outage. So concurrent callers share one token call; a
+// caller whose context has ended starts none and stops waiting for one; and
+// the next caller after a call ends, a failed one included, starts a new one.
+type coalescedAuth struct {
+	inner authn.Authenticator
+
+	mu   sync.Mutex
+	call *authCall // the token call under way, if any
+}
+
+// authCall is one token call of coalescedAuth's, which concurrent callers
+// wait for.
+type authCall struct {
+	done chan struct{} // closed once cfg and err are set
+	cfg  *authn.AuthConfig
+	err  error
+}
+
+func (c *coalescedAuth) Authorization() (*authn.AuthConfig, error) {
+	return c.AuthorizationContext(context.Background())
+}
+
+func (c *coalescedAuth) AuthorizationContext(ctx context.Context) (*authn.AuthConfig, error) {
+	c.mu.Lock()
+	call := c.call
+	if call == nil {
+		if ctx.Err() != nil {
+			c.mu.Unlock()
+			return nil, context.Cause(ctx)
+		}
+		call = &authCall{done: make(chan struct{})}
+		c.call = call
+		// The call outlives this caller's context: others wait on it.
+		go c.run(context.WithoutCancel(ctx), call)
+	}
+	c.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.cfg, call.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+func (c *coalescedAuth) run(ctx context.Context, call *authCall) {
+	call.cfg, call.err = authn.Authorization(ctx, c.inner)
+	c.mu.Lock()
+	c.call = nil
+	c.mu.Unlock()
+	close(call.done)
 }

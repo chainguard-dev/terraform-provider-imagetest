@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -170,5 +171,64 @@ exit 1`)
 	}
 	if auth != authn.Anonymous {
 		t.Errorf("Resolve() = %v, want authn.Anonymous", auth)
+	}
+}
+
+// TestKeychainStalledHelperChild resolves with a credential helper that
+// leaves token retrieval to a process it starts, and stalls. When the
+// context ends, that process stops too, not only the helper.
+func TestKeychainStalledHelperChild(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the helper's process group is killed on Linux and macOS")
+	}
+	child := dockerauthtest.PIDFile(t, "IMAGETEST_CHILD_PID")
+	dockerauthtest.Helper(t, "imagetest-child", `sleep 300 >/dev/null 2>&1 &
+echo $! > "$IMAGETEST_CHILD_PID.tmp" && mv "$IMAGETEST_CHILD_PID.tmp" "$IMAGETEST_CHILD_PID"
+wait`)
+	dockerauthtest.Config(t, map[string]any{"credHelpers": map[string]string{"example.com": "imagetest-child"}})
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	_, err := authn.Resolve(ctx, Keychain, name.MustParseReference("example.com/repo").Context())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Resolve() = %v, want the context's deadline", err)
+	}
+	// The killed child is reaped by its new parent, which can take a moment.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p, running := dockerauthtest.StillRunning(t, child)
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the helper's child (pid %d) still runs after the resolve returned", p)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestKeychainFailedHelperNamed resolves with a credential helper that
+// fails with a diagnostic on stdout, which the error withholds, in a config
+// with both credsStore and credHelpers. The error names the helper that
+// ran and the key it looked up.
+func TestKeychainFailedHelperNamed(t *testing.T) {
+	dockerauthtest.Helper(t, "imagetest-fail", `cat >/dev/null
+echo "token service unavailable"
+exit 1`)
+	dockerauthtest.Helper(t, "imagetest-other", `exit 1`)
+	dockerauthtest.Config(t, map[string]any{
+		"credsStore":  "imagetest-fail",
+		"credHelpers": map[string]string{"other.example.com": "imagetest-other"},
+	})
+
+	_, err := authn.Resolve(t.Context(), Keychain, name.MustParseReference("example.com/repo").Context())
+	if err == nil {
+		t.Fatal("Resolve() succeeded, want the helper's failure")
+	}
+	if !strings.Contains(err.Error(), "docker-credential-imagetest-fail for example.com") {
+		t.Errorf("Resolve() = %v, want it to name docker-credential-imagetest-fail and example.com", err)
+	}
+	if strings.Contains(err.Error(), "token service unavailable") {
+		t.Errorf("Resolve() = %v, quotes the helper's output", err)
 	}
 }

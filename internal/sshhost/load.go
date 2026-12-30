@@ -17,9 +17,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -236,7 +234,9 @@ const maxRedirects = 10
 //     itself would hold the load, and every request of the chain, in memory
 //     for as long as its context lasts. The response offering that redirect
 //     is refused, so no client's redirect check quotes its Location.
-//   - A redirect that would resend a request's body to another origin.
+//   - A redirect that would resend a token exchange's body, an OAuth
+//     refresh token say, to another origin. A blob upload's body may follow a
+//     307 or 308 to an object store, as the distribution spec allows.
 //
 // It also sends no request's Referer, and withholds the body of a non-200
 // response to a request whose query the registry client didn't set alone,
@@ -247,9 +247,24 @@ const maxRedirects = 10
 //
 // crossHost follows the bearer tokens go-containerregistry gets for a
 // registry a read was redirected to (see crossHostTokens); nil follows none.
+//
+// anyManifestSize leaves manifest reads uncapped by maxManifestBytes, which
+// only a load needs (see GuardTransport).
 type registryGuard struct {
-	inner     http.RoundTripper
-	crossHost *crossHostTokens
+	inner           http.RoundTripper
+	crossHost       *crossHostTokens
+	anyManifestSize bool
+}
+
+// GuardTransport returns inner, normally registrytransport.New's, behind
+// the checks a load's registry reads get (see registryGuard). The
+// provider's shared pusher and puller send through it too, so bundling,
+// publishing and test image reads get the same redirect, body and token
+// response handling as a load. Its manifest reads are not capped at
+// maxManifestBytes, a load's limit: the provider reads a base index of
+// any size go-containerregistry accepts, as it did before.
+func GuardTransport(inner http.RoundTripper) http.RoundTripper {
+	return registryGuard{inner: inner, crossHost: &crossHostTokens{}, anyManifestSize: true}
 }
 
 // crossHostTokens lets a redirected read carry the token its destination's
@@ -364,6 +379,21 @@ func (c *crossHostTokens) challenged(req *http.Request, resp *http.Response) {
 		c.challenges = appendBounded(c.challenges, newCrossHostGrant(key, req.URL, sentAuthority(req)))
 		c.mu.Unlock()
 	}
+}
+
+// exchangeChallenged reports whether u is exactly the URL of the token GET
+// go-containerregistry sends for a redirected read's challenge (see
+// challenged).
+func (c *crossHostTokens) exchangeChallenged(u *url.URL) bool {
+	key := sha256.Sum256([]byte(u.String()))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ch := range c.challenges {
+		if ch.key == key {
+			return true
+		}
+	}
+	return false
 }
 
 // issued grants tok, returned to the token exchange req, to every
@@ -499,7 +529,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 		return refuse(errors.New("refusing a registry request whose URL has no host"))
 	}
 	if req.URL.Scheme != "https" && !isLoopback(req.URL.Hostname()) {
-		return refuse(fmt.Errorf("refusing %s over plain HTTP: a load reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", guardOrigin(req.URL)))
+		return refuse(fmt.Errorf("refusing %s over plain HTTP: the provider reads a registry only over HTTPS unless it is on a loopback address, as Docker pulls by default", guardOrigin(req.URL)))
 	}
 	// net/http sets Response on each redirect's request to the response that
 	// redirected it, whose Request is the hop before.
@@ -514,8 +544,12 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// host. go-containerregistry's OAuth token request is a POST whose body
 	// carries the caller's refresh token (an identity token), and its realm
 	// redirect check lets a token service send it to another public HTTPS
-	// origin, so a body never follows a redirect off its origin.
-	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody &&
+	// origin, so a token request's body never follows a redirect off its
+	// origin. Other bodies do: a registry can answer a blob upload's PATCH
+	// with a 307 to a signed object store URL, which the distribution spec
+	// allows, and the layer is resent there (the client sets GetBody). Its
+	// Authorization header is still held to the registry by the check below.
+	if prev := req.Response; prev != nil && prev.Request != nil && req.Body != nil && req.Body != http.NoBody && g.isTokenRequest(req) &&
 		(!sameOrigin(prev.Request.URL, req.URL) || !sameAuthority(sentAuthority(prev.Request), sentAuthority(req))) {
 		return refuse(fmt.Errorf("refusing the redirect from %s to %s: it would resend the request's body, which can carry a credential, to another origin", guardOrigin(prev.Request.URL), guardOrigin(req.URL)))
 	}
@@ -589,7 +623,7 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 			// error that names no target URL to redact.
 			if next.Scheme != "https" && (next.Scheme != "http" || !isLoopback(next.Hostname())) {
 				_ = resp.Body.Close()
-				return nil, fmt.Errorf("refusing the redirect from %s to %s: a load reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
+				return nil, fmt.Errorf("refusing the redirect from %s to %s: the provider reads a registry only over HTTPS unless it is on a loopback address", guardOrigin(req.URL), redirectTarget(next))
 			}
 			// A hostless target ("https:/bucket/key?sig=...") fails in
 			// net/http with an error that quotes it; refused here, the
@@ -631,16 +665,63 @@ func (g registryGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	// a 3xx it doesn't follow (no Location) to the registry client, which
 	// quotes its body, and a followed one's body is discarded anyway.
 	// replaceBody keeps the status and headers, Location included.
-	if isTokenRequest(req) {
+	if g.isTokenRequest(req) {
 		return tokenResponse(req, resp, g.crossHost)
 	}
-	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || realmQuery(req)) {
+	// A write is classified by the request that began its chain: a 302 or
+	// 303 turns a commit PUT into a GET, whose 200 go-containerregistry
+	// still fails against the PUT's 201, body and all.
+	if first := firstRequest(req); first.Method != http.MethodGet && first.Method != http.MethodHead && (req.URL.RawQuery != "" || first.URL.RawQuery != "") && !writeAccepted(first, resp.StatusCode) {
+		// A push's upload goes to the Location the registry's upload
+		// initiation answered with (go-containerregistry's PATCH and
+		// commit PUT, each a fresh request), which can be a signed object
+		// store URL whose error body repeats it. Any status the client
+		// doesn't accept reaches its error with the body, a 200 from a
+		// storage gateway to the commit PUT or a 3xx without a Location
+		// say, so each keeps only its registry error codes, DENIED say
+		// (see withheldErrorCodes). This comes before the read rule below,
+		// a redirected write included: go-containerregistry restarts an
+		// upload on a temporary code, BLOB_UPLOAD_INVALID say, and fails a
+		// bare status for good.
+		return writeErrorResponse(req, resp)
+	}
+	if resp.StatusCode != http.StatusOK && req.URL.RawQuery != "" && (req.Response != nil || g.realmQuery(req)) {
 		replaceBody(resp, withheldBody, "text/plain; charset=utf-8")
 	}
-	if resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
+	if !g.anyManifestSize && resp.StatusCode == http.StatusOK && req.Method == http.MethodGet && isManifestRequest(req) {
 		return limitManifest(req, resp)
 	}
 	return resp, nil
+}
+
+// writeAccepted reports whether code is one go-containerregistry accepts
+// for req, a write that carries a query: 201 Created or 202 Accepted for an
+// upload's initiation or mount (POST), those or 204 No Content for its
+// PATCH, 200 OK, 201 or 202 for a manifest PUT a redirect sent there (its
+// chain began at /v2/<name>/manifests/<ref> with the manifest as its body),
+// and only 201 for an upload's commit PUT (remote.writer), which has no
+// body: the registry picks its Location, a manifest-shaped path included.
+// It reads none of their bodies.
+func writeAccepted(req *http.Request, code int) bool {
+	switch req.Method {
+	case http.MethodPost:
+		return code == http.StatusCreated || code == http.StatusAccepted
+	case http.MethodPatch:
+		return code == http.StatusCreated || code == http.StatusAccepted || code == http.StatusNoContent
+	case http.MethodPut:
+		if isManifestRequest(req) && hasBody(firstRequest(req)) {
+			return code == http.StatusOK || code == http.StatusCreated || code == http.StatusAccepted
+		}
+		return code == http.StatusCreated
+	default:
+		return code == http.StatusCreated
+	}
+}
+
+// hasBody reports whether req was sent with a body: a manifest PUT carries
+// the manifest, a blob upload's commit PUT nothing.
+func hasBody(req *http.Request) bool {
+	return req.ContentLength != 0 || (req.Body != nil && req.Body != http.NoBody)
 }
 
 // maxManifestBytes caps a manifest or index response a load reads: the
@@ -683,7 +764,7 @@ func limitManifest(req *http.Request, resp *http.Response) (*http.Response, erro
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
-		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d a load reads: %w", guardOrigin(req.URL), resp.ContentLength, limit, errManifestTooLarge)
+		return nil, fmt.Errorf("refusing the manifest from %s: it is %d bytes, over the %d the provider reads: %w", guardOrigin(req.URL), resp.ContentLength, limit, errManifestTooLarge)
 	}
 	resp.Body = &cappedBody{rc: resp.Body, left: limit, limit: limit, origin: guardOrigin(req.URL)}
 	return resp, nil
@@ -721,7 +802,7 @@ type cappedBody struct {
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads: %w", b.origin, b.limit, errManifestTooLarge)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes the provider reads: %w", b.origin, b.limit, errManifestTooLarge)
 	}
 	if int64(len(p)) > b.left+1 {
 		p = p[:b.left+1]
@@ -729,7 +810,7 @@ func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	b.left -= int64(n)
 	if b.left < 0 {
-		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes a load reads: %w", b.origin, b.limit, errManifestTooLarge)
+		return 0, fmt.Errorf("refusing the manifest from %s: it is over the %d bytes the provider reads: %w", b.origin, b.limit, errManifestTooLarge)
 	}
 	return n, err
 }
@@ -759,11 +840,23 @@ func isPingRequest(req *http.Request) bool {
 }
 
 // isTokenRequest reports whether req, or the request a redirect chain
-// began with, is one of go-containerregistry's token exchanges: its OAuth
-// POST (refreshOauth), a form carrying the refresh token, or its GET
-// (refreshBasic), which always sets scope and service. Its registry reads
-// are GETs and HEADs without a query.
-func isTokenRequest(req *http.Request) bool {
+// began with, is one of go-containerregistry's token exchanges, or may be
+// one: its OAuth POST (refreshOauth), a form carrying the refresh token;
+// any GET with scope or service in its query, as its GET (refreshBasic)
+// always has; or exactly the exchange a redirected read's challenge asks
+// for (crossHostTokens.challenged).
+//
+// A GET isn't matched to the realms discoveries recorded: the client sends
+// a token GET at its own registry's host with the scheme its discovery
+// settled on, not always the realm's, and it keeps a transport, with its
+// realm, for as long as it lives, past any bound on what the guard keeps.
+// Its registry reads send no query, so a GET with scope or service is a
+// token GET or a URL another party chose: a foreign layer's descriptor URL,
+// which the client fetches directly, can carry either. tokenResponse
+// passes a 200 whose body isn't one JSON value, as no layer is, through
+// whole, so such a layer is still read; an error response from it loses
+// only its body.
+func (g registryGuard) isTokenRequest(req *http.Request) bool {
 	first := req
 	for first.Response != nil && first.Response.Request != nil {
 		first = first.Response.Request
@@ -773,8 +866,10 @@ func isTokenRequest(req *http.Request) bool {
 		ct, _, _ := mime.ParseMediaType(first.Header.Get("Content-Type"))
 		return ct == "application/x-www-form-urlencoded"
 	case http.MethodGet:
-		q := first.URL.Query()
-		return q.Has("scope") || q.Has("service")
+		if q := first.URL.Query(); q.Has("scope") || q.Has("service") {
+			return true
+		}
+		return g.crossHost != nil && g.crossHost.exchangeChallenged(first.URL)
 	}
 	return false
 }
@@ -792,6 +887,18 @@ const maxTokenResponseBytes = 1 << 20
 //
 // A token is offered to crossHost, which grants it to a redirected
 // request's retry when it answers that request's challenge (issued).
+//
+// A 200 whose body isn't a JSON object passes unchanged, unread past its
+// first bytes, whatever its size, and so does one that starts like an
+// object but isn't valid JSON within the bytes read: it carries no token,
+// and go-containerregistry's decoding error for it quotes at most one
+// character. isTokenRequest tells a token GET by its URL alone (the
+// client marks its token requests only with a context key internal to
+// it, and sends them and a foreign layer's GET through the same
+// transport), and a registry can name a URL as its realm that also serves
+// a blob, a foreign layer's say, with scope and service in its query; that
+// blob's bytes reach the client whole. A layer is gzip, zstd or tar, none
+// of which is JSON.
 func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostTokens) (*http.Response, error) {
 	// A redirect net/http follows, its Location already checked: the body
 	// is discarded unread, so it is replaced unread, whatever its size.
@@ -799,11 +906,31 @@ func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostT
 		replaceBody(resp, withheldTokenBody, "text/plain; charset=utf-8")
 		return resp, nil
 	}
+	if resp.StatusCode == http.StatusOK {
+		br := bufio.NewReaderSize(resp.Body, tokenSniffBytes)
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{br, resp.Body}
+		if !startsJSONObject(br) {
+			return resp, nil
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
-	_ = resp.Body.Close()
 	if err != nil {
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("reading the token response from %s (status %d): %w", guardOrigin(req.URL), resp.StatusCode, redactURLQueries(err))
 	}
+	// A 200 whose body isn't JSON (a tar whose first entry's name starts
+	// with '{' has a NUL within its first 100 bytes) passes whole.
+	if resp.StatusCode == http.StatusOK && notJSON(raw) {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+		return resp, nil
+	}
+	_ = resp.Body.Close()
 	if len(raw) > maxTokenResponseBytes {
 		return nil, fmt.Errorf("refusing the token response from %s (status %d): it is over %d bytes", guardOrigin(req.URL), resp.StatusCode, maxTokenResponseBytes)
 	}
@@ -822,6 +949,42 @@ func tokenResponse(req *http.Request, resp *http.Response, crossHost *crossHostT
 	crossHost.issued(req, tok)
 	replaceBody(resp, string(raw), resp.Header.Get("Content-Type"))
 	return resp, nil
+}
+
+// notJSON reports whether raw, a body or its first bytes, isn't one JSON
+// value: it has a syntax error, or anything but whitespace follows its first
+// value (a tar whose first entry is named {} has NUL padding there). A
+// truncated value is not a syntax error, so a token response over
+// maxTokenResponseBytes is still refused rather than passed.
+func notJSON(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var v json.RawMessage
+	if err := dec.Decode(&v); err != nil {
+		var se *json.SyntaxError
+		return errors.As(err, &se) || (len(raw) <= maxTokenResponseBytes && !json.Valid(raw))
+	}
+	return len(bytes.TrimLeft(raw[dec.InputOffset():], " \t\r\n")) != 0
+}
+
+// tokenSniffBytes bounds the leading whitespace startsJSONObject skips.
+const tokenSniffBytes = 4096
+
+// startsJSONObject reports whether br's first byte after JSON whitespace,
+// within tokenSniffBytes, is '{', reading nothing from br (it peeks). A body
+// that is empty, or all whitespace that far, counts as one, so tokenResponse
+// still reads it.
+func startsJSONObject(br *bufio.Reader) bool {
+	// Peek returns what it could read on a short body, with its error.
+	b, _ := br.Peek(tokenSniffBytes)
+	for _, c := range b {
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			return c == '{'
+		}
+	}
+	return true
 }
 
 // anonymousExchange reports whether req, a token request, and every request
@@ -869,22 +1032,59 @@ var registryErrorCodes = map[string]bool{
 	"DIGEST_INVALID": true, "MANIFEST_BLOB_UNKNOWN": true, "MANIFEST_INVALID": true,
 	"MANIFEST_UNKNOWN": true, "NAME_INVALID": true, "NAME_UNKNOWN": true,
 	"SIZE_INVALID": true, "UNAUTHORIZED": true, "DENIED": true, "UNSUPPORTED": true,
-	"TOOMANYREQUESTS": true,
+	"TOOMANYREQUESTS": true, "MANIFEST_UNVERIFIED": true, "TAG_INVALID": true,
+	// go-containerregistry retries a write that fails with only these
+	// (transport.Error.Temporary), with BLOB_UPLOAD_INVALID and
+	// TOOMANYREQUESTS above.
+	"UNKNOWN": true, "UNAVAILABLE": true,
 }
 
 // withheldTokenError returns the body and content type that replace a
-// token exchange's error body raw. A registry error document keeps each
-// error's code, the diagnostic go-containerregistry prints first, and
-// drops its message and detail, which can repeat what the request sent;
-// anything else is withheld whole.
+// token exchange's error body raw (see withheldErrorCodes).
 func withheldTokenError(raw []byte) (string, string) {
+	return withheldErrorCodes(raw, withheldTokenBody)
+}
+
+// withheldUploadBody replaces the error body of a write to a URL with a
+// query that has no registry error codes.
+const withheldUploadBody = "(response body withheld: the upload URL has a query, a signed one say, which the body may repeat)"
+
+// writeErrorResponse returns resp, an error answering req, a write to a URL
+// with a query, with its body reduced to its registry error codes.
+func writeErrorResponse(req *http.Request, resp *http.Response) (*http.Response, error) {
+	// A redirect net/http follows, its Location already checked: the body
+	// is discarded unread, so it is replaced unread, and a short or slow
+	// one doesn't stop the client following it.
+	if isFollowedRedirect(resp.StatusCode) && resp.Header.Get("Location") != "" {
+		replaceBody(resp, withheldUploadBody, "text/plain; charset=utf-8")
+		return resp, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("reading the error response from %s (status %d): %w", guardOrigin(req.URL), resp.StatusCode, redactURLQueries(err))
+	}
+	if len(raw) > maxTokenResponseBytes {
+		raw = nil
+	}
+	body, contentType := withheldErrorCodes(raw, withheldUploadBody)
+	replaceBody(resp, body, contentType)
+	return resp, nil
+}
+
+// withheldErrorCodes returns the body and content type that replace an
+// error body raw whose text can repeat a credential. A registry error
+// document keeps each error's code, the diagnostic go-containerregistry
+// prints first, and drops its message and detail, which can repeat what
+// the request sent; anything else is replaced by withheld.
+func withheldErrorCodes(raw []byte, withheld string) (string, string) {
 	var doc struct {
 		Errors []struct {
 			Code string `json:"code"`
 		} `json:"errors"`
 	}
 	if json.Unmarshal(raw, &doc) != nil || len(doc.Errors) == 0 {
-		return withheldTokenBody, "text/plain; charset=utf-8"
+		return withheld, "text/plain; charset=utf-8"
 	}
 	type safeError struct {
 		Code    string `json:"code"`
@@ -895,13 +1095,13 @@ func withheldTokenError(raw []byte) (string, string) {
 	}{}
 	for _, e := range doc.Errors {
 		if !registryErrorCodes[e.Code] {
-			return withheldTokenBody, "text/plain; charset=utf-8"
+			return withheld, "text/plain; charset=utf-8"
 		}
 		out.Errors = append(out.Errors, safeError{Code: e.Code, Message: "(message withheld)"})
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
-		return withheldTokenBody, "text/plain; charset=utf-8"
+		return withheld, "text/plain; charset=utf-8"
 	}
 	return string(b), "application/json"
 }
@@ -914,11 +1114,15 @@ const withheldBody = "(response body withheld: the request's URL has a query the
 // has a query that go-containerregistry didn't build: its registry reads
 // send none, and its token GET (refreshBasic) sets only scope and service
 // over the realm's own query. Its OAuth token POST (refreshOauth) sends the
-// realm URL as the challenge gave it, so any query on a request other than
-// a GET or HEAD is the realm's.
-func realmQuery(req *http.Request) bool {
+// realm URL as the challenge gave it, so the query of a token request
+// other than a GET is the realm's. The client's other writes carry only
+// queries it set (a blob mount's mount and from, an upload commit's
+// digest) or the registry's own upload Location (_state, say, or a signed
+// object store URL); RoundTrip keeps only the registry error codes of
+// their error bodies (writeErrorResponse).
+func (g registryGuard) realmQuery(req *http.Request) bool {
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return req.URL.RawQuery != ""
+		return req.URL.RawQuery != "" && g.isTokenRequest(req)
 	}
 	for k := range req.URL.Query() {
 		if k != "scope" && k != "service" {
@@ -1023,87 +1227,8 @@ func isFollowedRedirect(code int) bool {
 	return false
 }
 
-// urlQuery matches the query of a URL in an error message, up to the
-// quote, space or end that closes the URL: an http or https URL, its
-// scheme in any case, with a host, without one ("https:/token?sig=...") or
-// opaque ("https:token?sig=...", which net/url parses with no host and
-// go-containerregistry accepts as a realm), a network-path reference
-// ("//host/path?query") or a path-absolute one ("/token?query").
-var urlQuery = regexp.MustCompile(`(?i)((?:https?:|/)[^\s"?]*)\?[^\s"]*`)
-
-// quotedURLQuery matches the query of a URL in a Go-quoted string (%q,
-// strconv.Quote), up to the closing quote, so a space or other character
-// in the query doesn't end it early: net/http quotes a redirect's raw
-// Location, and go-containerregistry quotes the URL it resolved from it,
-// which differs from that Location.
-var quotedURLQuery = regexp.MustCompile(`(?i)"((?:https?:|/)(?:[^"\\?]|\\.)*)\?(?:[^"\\]|\\.)*"`)
-
-// redactURLQueries returns err with the query of each URL in its message
-// replaced by "?REDACTED", and nil for nil. A registry can redirect a blob
-// read to a presigned URL (an S3-compatible store's, say) whose query
-// carries a signature, and net/http's *url.Error quotes the whole URL; so
-// does go-containerregistry for a manifest read, which it redacts only in
-// part. Every fmt.Errorf wrap fixes its message when it is made, so the
-// message is redacted here, once, at the end of the chain. The result
-// unwraps to err, so errors.Is and errors.As see the chain as before.
-func redactURLQueries(err error) error {
-	if err == nil {
-		return nil
-	}
-	msg := err.Error()
-	// net/http's *url.Error quotes its URL whole, and an opaque or hostless
-	// URL can hold a space before its query ("https:token path?sig=...", a
-	// Bearer realm's as the challenge parser keeps it), where urlQuery
-	// stops. So each URL a *url.Error in the chain names has its query cut
-	// from the message as that error formatted it, before the expression
-	// catches the forms it knows in the rest.
-	for _, ue := range urlErrors(err) {
-		if i := strings.IndexByte(ue.URL, '?'); i >= 0 {
-			msg = strings.ReplaceAll(msg, strconv.Quote(ue.URL), strconv.Quote(ue.URL[:i]+"?REDACTED"))
-		}
-	}
-	msg = quotedURLQuery.ReplaceAllString(msg, `"${1}?REDACTED"`)
-	red := urlQuery.ReplaceAllString(msg, "${1}?REDACTED")
-	if red == err.Error() {
-		return err
-	}
-	return &redactedError{msg: red, err: err}
-}
-
-// urlErrors returns each *url.Error in err's chain, through both Unwrap
-// forms.
-func urlErrors(err error) []*url.Error {
-	var out []*url.Error
-	var walk func(error)
-	walk = func(e error) {
-		for e != nil {
-			if ue, ok := e.(*url.Error); ok {
-				out = append(out, ue)
-			}
-			switch u := e.(type) {
-			case interface{ Unwrap() []error }:
-				for _, c := range u.Unwrap() {
-					walk(c)
-				}
-				return
-			case interface{ Unwrap() error }:
-				e = u.Unwrap()
-			default:
-				return
-			}
-		}
-	}
-	walk(err)
-	return out
-}
-
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
+// redactURLQueries is registrytransport.RedactURLQueries.
+func redactURLQueries(err error) error { return registrytransport.RedactURLQueries(err) }
 
 // redirectTarget names a redirect's destination for an error: its scheme,
 // and plain HTTP's origin, but never its path or query.
@@ -1123,9 +1248,15 @@ func guardOrigin(u *url.URL) string {
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
-// isLoopback reports whether host is localhost or a loopback address.
+// isLoopback reports whether host is localhost, a *.localhost name (RFC
+// 6761 reserves both for loopback), either with a trailing root dot, or a
+// loopback address. The transport
+// under the guard (registrytransport.New) dials plain HTTP only to an
+// address that is loopback once resolved, whatever the name.
 func isLoopback(host string) bool {
-	if host == "localhost" {
+	// A fully qualified name's one root dot ("localhost.") names the same
+	// host.
+	if h := strings.TrimSuffix(strings.ToLower(host), "."); h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
